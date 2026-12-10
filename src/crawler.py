@@ -2,6 +2,7 @@
 Main web crawler orchestrator with smooth rate limiting and modular architecture.
 Refactored for better code practices and maintainability.
 """
+import os
 import requests
 import socket
 import ssl
@@ -21,16 +22,61 @@ import nest_asyncio
 # crawler state, and threading that through arguments would be a far
 # larger change than moving the code.
 from src.core.crawl.analysis import AnalysisPassesMixin
+from src.core.crawl.archiving import ArchivingMixin
 from src.core.crawl.fetching import FetchingMixin
 from src.core.crawl.lifecycle import LifecycleMixin
 from src.core.crawl.pagespeed import PageSpeedMixin
 from src.core.crawl.persistence import PersistenceMixin
+from src.core.crawl.results import ResultsMixin
+from src.core.scoped_session import ScopedSession
 
 # Extensions treated as images by the "Crawl Images" setting
 IMAGE_EXTENSIONS = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'ico', 'avif', 'bmp'}
 
-# Parallel HEAD checks used for broken-image detection
-IMAGE_CHECK_WORKERS = 5
+# Parallel HEAD checks for images and (uncrawled) external links
+HEAD_CHECK_WORKERS = 5
+IMAGE_CHECK_WORKERS = HEAD_CHECK_WORKERS  # the name it had before external links were checked too
+
+
+def _header_text(value):
+    """A response header as the server meant it. http.client decodes headers
+    as latin-1, but non-ASCII header bytes are nearly always UTF-8 (requests
+    applies the same repair to Location when it follows a redirect)."""
+    if not value:
+        return ''
+    try:
+        return value.encode('latin-1').decode('utf-8')
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
+
+
+def _header_canonicals(link_header):
+    """URLs a Link response header declares canonical, e.g.
+    Link: <https://example.com/page>; rel="canonical"."""
+    if not link_header:
+        return []
+    try:
+        # requests joins repeated headers with ", ", Playwright with "\n"
+        links = requests.utils.parse_header_links(
+            _header_text(link_header).replace('\n', ', '))
+    except Exception:
+        return []
+    return [link['url'].strip() for link in links
+            if link.get('url') and 'canonical' in str(link.get('rel', '')).lower().split()]
+
+
+def _apply_header_canonicals(result, link_header):
+    """Merge canonicals from the Link header into the row: they count
+    towards multiple/conflicting canonicals, and stand in for the HTML
+    tag when the page has none (PDFs can only declare one this way)."""
+    urls = _header_canonicals(link_header)
+    if not urls:
+        return
+    result['canonical_header'] = urls[0]
+    result['canonicals'] = ((result.get('canonicals') or []) + urls)[:MAX_CANONICALS]
+    result['canonical_count'] = (result.get('canonical_count') or 0) + len(urls)
+    if not result.get('canonical_url'):
+        result['canonical_url'] = urls[0]
 
 
 def classify_fetch_error(exc_or_msg):
@@ -41,13 +87,15 @@ def classify_fetch_error(exc_or_msg):
     Falls back to message inspection.
 
     Returns one of: 'dns_not_found', 'timeout', 'connection_refused',
-    'ssl_error', 'connection_error'.
+    'ssl_error', 'redirect_loop', 'connection_error'.
     """
     if isinstance(exc_or_msg, BaseException):
         seen = set()
         cur = exc_or_msg
         while cur is not None and id(cur) not in seen:
             seen.add(id(cur))
+            if isinstance(cur, requests.exceptions.TooManyRedirects):
+                return 'redirect_loop'
             if isinstance(cur, socket.gaierror):
                 return 'dns_not_found'
             if isinstance(cur, ssl.SSLError) or isinstance(cur, requests.exceptions.SSLError):
@@ -59,6 +107,8 @@ def classify_fetch_error(exc_or_msg):
             cur = getattr(cur, '__cause__', None) or getattr(cur, '__context__', None)
 
     msg = str(exc_or_msg).lower()
+    if 'too many redirects' in msg or 'err_too_many_redirects' in msg or 'exceeded 30 redirects' in msg:
+        return 'redirect_loop'
     dns_markers = (
         'getaddrinfo failed',
         'name or service not known',
@@ -90,20 +140,35 @@ from src.core.issue_detector import IssueDetector
 from src.core.memory_monitor import MemoryMonitor
 from src.core.memory_profiler import UserMemoryTracker
 from src.core.event_log import CrawlEventLog
-from src.core import header_checks
+from src.core import header_checks, http_status
 from src.utils.url_params import DEFAULT_TRACKING_PARAMS, strip_tracking_params
+from src.core.custom_extractor import CustomExtractor
+from src.core.warc_archiver import WarcArchiver, ARCHIVES_DIR, warc_path_for_crawl  # noqa: F401
+from src.core.page_requisites import RequisiteArchiver  # noqa: F401
+from src.core.crawl_analysis import ANALYSIS_ISSUES
+from src.core.link_manager import normalize_url
+from src.core.seo_extractor import MAX_CANONICALS
+from src.crawl_db import ANALYSIS_KEYS
+
+# Upper bound on URLs accepted for one list-mode crawl
+MAX_LIST_URLS = 100000
+
+# Issues produced once the crawl finishes; a resumed crawl recomputes them
+RECOMPUTED_AT_FINISH = ANALYSIS_ISSUES | {'Duplicate Content Detected'}
 
 
 class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
-                 PersistenceMixin, PageSpeedMixin):
+                 PersistenceMixin, PageSpeedMixin, ArchivingMixin, ResultsMixin):
     """
     Main web crawler with smooth rate limiting and comprehensive SEO analysis.
     Uses modular architecture with separate components for different responsibilities.
     """
 
     def __init__(self, crawl_id=None, resume_from_db=False):
-        # HTTP session
-        self.session = requests.Session()
+        # HTTP session. ScopedSession refuses a redirect to a host outside
+        # the crawl: requests follows a Location header wherever it points,
+        # and the scope filter only governs which URLs get queued.
+        self.session = ScopedSession()
         self.session.headers.update({
             'User-Agent': 'Toadstone/1.0 (Web Crawler)'
         })
@@ -112,13 +177,17 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
         # Base URL tracking
         self.base_url = None
         self.base_domain = None
+        self.start_url = None  # the seed; never reported as an orphan
 
         # Component instances (initialized on demand)
         self.rate_limiter = None
         self.link_manager = None
         self.js_renderer = None
+        self.warc_archiver = None
+        self.requisite_archiver = None
         self.sitemap_parser = None
         self.issue_detector = None
+        self.custom_extractor = None
         self.seo_extractor = SEOExtractor()
         self.memory_monitor = MemoryMonitor()
         self.user_memory = UserMemoryTracker()
@@ -167,13 +236,32 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
         self._robots_cache = {}
         self._robots_delay_applied = False
 
-        # Image status cache (avoids re-checking the same image URL across pages)
-        self._image_status_cache = {}
+        # Robots.txt fetches, one lock per robots URL so parallel workers
+        # on the same host fetch it once
+        self._robots_locks = {}
+        self._robots_locks_guard = threading.Lock()
+
+        # Every URL listed in the site's XML sitemaps (normalised), for the
+        # in_sitemap column. Filled by background discovery; empty when no
+        # sitemap was found or discovery is off.
+        self.sitemap_urls = set()
+
+        # HEAD status cache (avoids re-checking the same URL across pages)
+        self._head_status_cache = {}
         # Transfer size per image URL, measured by the HEAD check and written
         # back onto each page's images[] so the weight checks can read it
         self._image_size_cache = {}
-        # Image URLs already given a synthesized result row from a HEAD check
-        self._synthesized_image_urls = set()
+        # URLs already given a synthesized result row from a HEAD check
+        self._synthesized_urls = set()
+
+        # How many of the issue detector's issues have been batched already
+        self._issues_taken = 0
+
+        # A headless crawl is run by an API client that reads its results
+        # back from the database, so nothing watches it live: it journals
+        # nothing for a UI. Unlike upstream it still holds its rows and
+        # links, because the site-wide checks at the end read them.
+        self.headless = False
 
         # Database persistence
         self.crawl_id = crawl_id
@@ -210,12 +298,12 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
         """Size the urllib3 connection pool to the work actually in flight.
 
         requests defaults to 10 connections per host, but two things draw from
-        the pool at once: the crawl workers, and the image HEAD checks which run
-        their own pool of IMAGE_CHECK_WORKERS threads. Exceeding the limit makes
+        the pool at once: the crawl workers, and the HEAD checks which run
+        their own pool of HEAD_CHECK_WORKERS threads. Exceeding the limit makes
         urllib3 discard established connections ("Connection pool is full"),
         paying a fresh TCP and TLS handshake for the next request to that host.
         """
-        size = max(10, int(concurrency) + IMAGE_CHECK_WORKERS + 5)
+        size = max(10, int(concurrency) + HEAD_CHECK_WORKERS + 5)
         adapter = requests.adapters.HTTPAdapter(
             pool_connections=size, pool_maxsize=size, max_retries=0)
         self.session.mount('http://', adapter)
@@ -228,6 +316,14 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
             'max_urls': 1000,
             'delay': 1.0,
             'follow_redirects': True,
+            # Follow a redirect that leaves the crawled host. True keeps the
+            # long-standing behaviour: the hop is made once so the
+            # destination is recorded, and its links are attributed to the
+            # other host without entering the queue (tests/fixture_tests.py,
+            # test_cross_domain_redirect). Set False to confine a crawl to
+            # one host - what you want when the copy you are crawling is
+            # served by a config that canonicalises to the live site.
+            'follow_offsite_redirects': True,
             'crawl_external': False,
             'user_agent': 'Toadstone/1.0 (Web Crawler)',
             'timeout': 10,
@@ -291,6 +387,9 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
             'js_viewport_width': 1920,
             'js_viewport_height': 1080,
             'js_max_concurrent_pages': 3,
+            'custom_extractors': [],
+            'list_mode': False,
+            'archive_warc': False,
             'issue_exclusion_patterns': [
                 # WordPress admin & system paths
                 '/wp-admin/*', '/wp-content/plugins/*', '/wp-content/themes/*', '/wp-content/uploads/*',
@@ -462,7 +561,7 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
                         if depth > self.config['max_depth']:
                             continue
 
-                        # Submit crawl task immediately - rate limiting happens inside the worker
+                        # Rate limiting happens in _crawl_url_with_requests
                         print(f"Submitting task for: {current_url}")
                         future = executor.submit(self._crawl_url, current_url, depth)
                         active_futures[future] = current_url
@@ -475,35 +574,7 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
                             try:
                                 result = future.result()
                                 if result:
-                                    with self.results_lock:
-                                        self.crawl_results.append(result)
-                                        self.stats['crawled'] += 1
-                                        self.pages_crawled += 1
-                                        self.stats['depth'] = max(self.stats['depth'], result.get('depth', 0))
-                                        print(f"Added URL to results: {result['url']} - Total in results: {len(self.crawl_results)}")
-                                        self.event_log.emit('url', result)
-                                        if self.db_save_enabled:
-                                            self.unsaved_urls.append(result)
-
-                                    # Track per-user memory
-                                    self.user_memory.track_url(result)
-
-                                    # Detect issues
-                                    issues_before = len(self.issue_detector.detected_issues)
-                                    self.issue_detector.detect_issues(result)
-                                    issues_after = len(self.issue_detector.detected_issues)
-
-                                    # Track + batch new issues
-                                    if issues_after > issues_before:
-                                        new_issues = self.issue_detector.detected_issues[issues_before:issues_after]
-                                        self.event_log.emit_many('issue', new_issues)
-                                        self.user_memory.track_issues(new_issues)
-                                        if self.db_save_enabled:
-                                            self.unsaved_issues.extend(new_issues)
-
-                                    if (self.db_save_enabled and
-                                            len(self.unsaved_urls) >= self.batch_save_size):
-                                        self._save_batch_to_db()
+                                    self._accept_result(result)
                             except Exception as e:
                                 print(f"Error in crawl task: {e}")
 
@@ -548,45 +619,7 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
                 self._run_pagespeed_analysis()
                 self.is_running_pagespeed = False
 
-            # Update all linked_from fields before completing
-            self._update_all_linked_from()
-
-            # Run duplication detection on all crawled content
-            if self.issue_detector and self.config.get('enable_duplication_check', True):
-                print("Running duplication detection...")
-                duplication_threshold = self.config.get('duplication_threshold', 0.85)
-                self._detect_duplication_issues(duplication_threshold)
-                print(f"Duplication detection complete. Total issues: {len(self.issue_detector.get_issues())}")
-
-            if self.issue_detector:
-                self._detect_tracking_link_issues()
-                self._audit_sitemaps()
-                self._detect_freshness_issues()
-                self._run_amp_checks()
-                self._run_pdf_checks()
-                self._run_link_metrics()
-                self._run_spell_check()
-                self._run_google_checks()
-                self._run_agent_analysts()
-                self._run_technical_checks()
-                self._run_header_checks()
-                self._analyse_link_graph()
-                self._audit_cms()
-                self._run_consistency_rules()
-
-        # Save final data and set appropriate status
-        if self.db_save_enabled and self.crawl_id:
-            self._save_batch_to_db(force=True)
-            self._detect_content_integrity_issues()
-            self._save_batch_to_db(force=True)
-            from src.crawl_db import set_crawl_status
-            if self._demo_limit_reached:
-                set_crawl_status(self.crawl_id, 'demo_stopped')
-            else:
-                set_crawl_status(self.crawl_id, 'completed')
-            self._stamp_first_seen()
-            self._prune_old_crawls()
-            self._notify_webhook()
+        self._finish_crawl()
 
         # Mark crawl as complete
         self.is_running = False
@@ -707,17 +740,13 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
 
     def _journal_new_issues(self, detect):
         """Run an end-of-crawl check, then journal/track/batch whatever it added"""
-        issues_before = len(self.issue_detector.detected_issues)
         detect()
-        new_issues = self.issue_detector.detected_issues[issues_before:]
-        if new_issues:
-            self.event_log.emit_many('issue', new_issues)
-            self.user_memory.track_issues(new_issues)
-            if self.db_save_enabled:
-                self.unsaved_issues.extend(new_issues)
+        self._take_new_issues()
 
     def _update_all_linked_from(self):
         """Update linked_from field for all crawled URLs based on collected source_pages data"""
+        if not self.link_manager:
+            return
         print("Updating linked_from data for all URLs...")
         updated = []
 
@@ -727,36 +756,76 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
                 result['linked_from'] = sources
                 updated.append(result)
 
-        if updated:
-            self.event_log.emit_many('url_update', updated)
+        if updated and not self.headless:
+            self.event_log.emit_many('url_update', [self._client_url_data(u) for u in updated])
         print(f"Updated linked_from data for {len(updated)} URLs")
 
-    def _check_image_statuses(self, image_links, depth=0):
-        """HEAD-check image URLs to detect broken images.
+    def _head_check_new_links(self, new_links, result, depth):
+        """HEAD-check a page's new image links and uncrawled external links.
 
-        Uses a per-crawl cache so the same image URL is only checked once
-        even if it appears on many pages.  Runs up to 5 checks in parallel,
-        capped at 50 images per page to avoid blocking the crawl.
-
-        Images that won't be fetched as full crawl targets get a result row
-        synthesized from the HEAD response so they appear in the Images tab
-        without downloading the file.
+        Off-domain images are checked whatever crawl_external says: they are
+        assets of the page embedding them, and sites on Wix, Shopify,
+        Squarespace etc. serve every image from a CDN host. External links
+        are checked when crawl_external is off, so the External tab still
+        lists them (with status) without crawling the other site.
         """
-        check_external = self.config.get('crawl_external', False)
+        image_links = [l for l in new_links if l.get('placement') == 'image']
+        if image_links:
+            self._head_check_links(image_links, depth)
+            self._apply_image_sizes(result)
+            # 401/403/429 mean the CDN refused *this crawler*, not that the
+            # image is missing - see src/core/http_status.py
+            broken = [l for l in image_links
+                      if http_status.is_broken(l.get('target_status'))
+                      or http_status.is_no_response(l.get('target_status'))]
+            blocked = [l for l in image_links
+                       if http_status.is_blocked(l.get('target_status'))]
+            if broken:
+                result['broken_images'] = [
+                    {'url': l['target_url'], 'status': l['target_status']}
+                    for l in broken
+                ]
+            if blocked:
+                result['blocked_images'] = [
+                    {'url': l['target_url'], 'status': l['target_status']}
+                    for l in blocked
+                ]
 
+        # List mode checks the list itself, so outbound links
+        # are recorded but left unprobed
+        if self.config.get('list_mode'):
+            return
+
+        if (not self.config.get('crawl_external', False)
+                and self.config.get('check_external_links', True)):
+            external_links = [l for l in new_links
+                              if l.get('placement') != 'image' and not l.get('is_internal')
+                              and urlparse(l['target_url']).scheme in ('http', 'https')]
+            if external_links:
+                self._head_check_links(external_links, depth, link_check_only=True)
+
+    def _head_check_links(self, links, depth=0, link_check_only=False):
+        """HEAD-check link targets that won't be fetched as crawl targets.
+
+        Uses a per-crawl cache so the same URL is only checked once even if
+        it appears on many pages.  Runs up to 5 checks in parallel, capped at
+        50 URLs per call to avoid blocking the crawl.
+
+        URLs that won't be fetched as full crawl targets get a result row
+        synthesized from the HEAD response so they appear in the Images /
+        External tabs without downloading the body. link_check_only marks
+        rows for links to sites that were not crawled, which the Overview
+        leaves out.
+        """
         # Statuses set here are journalled at the end: these links were already
         # announced by the link manager, so the UI only learns about a HEAD
         # result if we emit an update for it
         mutated = []
 
         to_check = []
-        for link in image_links:
+        for link in links:
             url = link['target_url']
-            # Respect the external-crawling setting: don't request (or mint
-            # result rows for) images hosted off-domain unless it's enabled
-            if not check_external and not self.link_manager.is_internal(url):
-                continue
-            cached = self._image_status_cache.get(url)
+            cached = self._head_status_cache.get(url)
             if cached is not None:
                 if link.get('target_status') != cached:
                     link['target_status'] = cached
@@ -780,6 +849,12 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
                 if self.rate_limiter:
                     self.rate_limiter.acquire()
                 resp = self.session.head(url, timeout=5, allow_redirects=True)
+                # Plenty of servers refuse HEAD but serve GET; confirm with a
+                # streamed GET whose body is never read
+                if resp.status_code in (403, 405, 501):
+                    resp.close()
+                    resp = self.session.get(url, timeout=5, allow_redirects=True, stream=True)
+                    resp.close()
                 link['target_status'] = resp.status_code
                 content_type = resp.headers.get('content-type', '').split(';')[0]
                 try:
@@ -788,16 +863,20 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
                     size = 0
             except Exception:
                 link['target_status'] = 0
-            self._image_status_cache[url] = link['target_status']
+            self._head_status_cache[url] = link['target_status']
             if size:
                 self._image_size_cache[url] = size
 
-            # Skip synthesis for URLs that will be (or were) crawled for real
+            # Skip synthesis for URLs crawled for real. List mode
+            # keeps its rows to exactly the listed URLs.
+            if self.config.get('list_mode'):
+                return
             if not self._should_crawl_url(url):
-                self._record_image_result(url, link['target_status'], content_type, size, depth)
+                self._record_head_result(url, link['target_status'], content_type, size, depth,
+                                         link_check_only)
 
         batch = to_check[:50]
-        with ThreadPoolExecutor(max_workers=min(IMAGE_CHECK_WORKERS, len(batch))) as pool:
+        with ThreadPoolExecutor(max_workers=min(HEAD_CHECK_WORKERS, len(batch))) as pool:
             pool.map(_head_check, batch)
 
         mutated.extend(batch)
@@ -805,7 +884,7 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
 
     def _emit_link_updates(self, links):
         """Journal status changes made to links outside the link manager"""
-        if links:
+        if links and not self.headless:
             self.event_log.emit_many('link_update', links)
 
     def _apply_image_sizes(self, result):
@@ -855,26 +934,35 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
                 image['top_px'] = seen['top_px']
             if seen.get('fetchpriority'):
                 image['fetchpriority'] = seen['fetchpriority']
+            # How much of the image is really in the first screenful: an image
+            # that only clips the fold line does not delay the largest paint.
+            for measure in ('fold_visible_ratio', 'fold_area_share'):
+                if seen.get(measure) is not None:
+                    image[measure] = seen[measure]
 
-    def _record_image_result(self, url, status_code, content_type, size, depth):
-        """Add a result row for an image from its HEAD response (no body download)"""
+    def _record_head_result(self, url, status_code, content_type, size, depth,
+                            link_check_only=False):
+        """Add a result row for a URL from its HEAD response (no body download)"""
         sources = self.link_manager.get_source_pages(url)
 
         with self.results_lock:
-            if url in self._synthesized_image_urls:
+            if url in self._synthesized_urls:
                 return
-            self._synthesized_image_urls.add(url)
+            self._synthesized_urls.add(url)
 
             result = self.seo_extractor.create_empty_result(url, depth, status_code)
             result['content_type'] = content_type
             result['size'] = size
             result['is_internal'] = self.link_manager.is_internal(url)
             result['linked_from'] = sources
-            self.crawl_results.append(result)
+            result['link_check_only'] = link_check_only
+            self._finalize_result(result)
+            self.crawl_results.append(self._kept_result(result))
             self.stats['crawled'] += 1
             # a result counts as discovered (issue #94)
             self.link_manager.mark_discovered(url)
-            self.event_log.emit('url', result)
+            if not self.headless:
+                self.event_log.emit('url', self._client_url_data(result))
             if self.db_save_enabled:
                 self.unsaved_urls.append(result)
 
@@ -939,6 +1027,17 @@ class WebCrawler(LifecycleMixin, FetchingMixin, AnalysisPassesMixin,
             parsed = urlparse(url)
             robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
 
+            with self._robots_locks_guard:
+                host_lock = self._robots_locks.setdefault(robots_url, threading.Lock())
+            with host_lock:
+                return self._robots_allows(robots_url, url)
+
+        except Exception:
+            return True
+
+    def _robots_allows(self, robots_url, url):
+        """Fetch (once) and consult robots.txt; caller holds the host lock"""
+        try:
             if robots_url not in self._robots_cache:
                 rp = RobotFileParser()
                 rp.set_url(robots_url)

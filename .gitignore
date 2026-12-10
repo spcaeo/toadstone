@@ -31,3 +31,4 @@ reports/
 # The generated demo site is published from the gh-pages branch,
 # not from main. Keep the generator, not its output.
 demo-site/
+.venv/

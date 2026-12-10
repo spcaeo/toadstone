@@ -13,6 +13,36 @@ from contextlib import contextmanager
 import os
 DB_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'users.db')
 
+# Row fields stored together in the crawled_urls.analysis JSON column rather
+# than one column each: indexing directives, tag counts, redirect details and
+# the end-of-crawl analysis (inlinks, Link Score, sitemap membership).
+ANALYSIS_KEYS = (
+    'x_robots_tag', 'title_count', 'meta_description_count', 'h1_count',
+    'canonicals', 'canonical_count', 'canonical_header',
+    'redirected_to', 'redirect_target',
+    'indexability', 'indexability_status',
+    'inlinks', 'outlinks', 'link_score', 'in_sitemap',
+)
+
+
+def _load_analysis(text):
+    """The analysis column as a dict of known keys. Anything unreadable
+    yields {} for that row: one bad value must not lose a whole crawl."""
+    if not text:
+        return {}
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {k: value[k] for k in ANALYSIS_KEYS if k in value}
+
+
+def _analysis_json(url_data):
+    values = {k: url_data[k] for k in ANALYSIS_KEYS if url_data.get(k) is not None}
+    return json.dumps(values) if values else None
+
 @contextmanager
 def get_db():
     """Context manager for database connections"""
@@ -118,6 +148,8 @@ def save_url_batch(crawl_id, urls):
                     json.dumps(url_data.get('h2', [])),
                     json.dumps(url_data.get('h3', [])),
                     url_data.get('word_count'),
+                    url_data.get('body_text', ''),
+                    json.dumps(url_data.get('heading_texts', [])),
                     url_data.get('canonical_url'),
                     url_data.get('lang'),
                     url_data.get('charset'),
@@ -155,7 +187,11 @@ def save_url_batch(crawl_id, urls):
                     url_data.get('ttfb'),
                     url_data.get('processing_time'),
                     json.dumps(url_data.get('json_ld_raw', [])),
-                    json.dumps(url_data.get('json_ld_errors', []))
+                    json.dumps(url_data.get('json_ld_errors', [])),
+                    url_data.get('link_check_only', False),
+                    (json.dumps(url_data['custom_extraction'])
+                     if url_data.get('custom_extraction') is not None else None),
+                    _analysis_json(url_data)
                 )
                 rows.append(row)
 
@@ -163,6 +199,7 @@ def save_url_batch(crawl_id, urls):
                 INSERT INTO crawled_urls (
                     crawl_id, url, status_code, content_type, size, is_internal, depth,
                     title, meta_description, h1, h2, h3, word_count,
+                    body_text, heading_texts,
                     canonical_url, lang, charset, viewport, robots,
                     meta_tags, og_tags, twitter_tags, json_ld, analytics, images,
                     hreflang, schema_org, redirects, linked_from,
@@ -171,8 +208,9 @@ def save_url_batch(crawl_id, urls):
                     main_text, main_text_hash, simhash, main_word_count,
                     headings, heading_text_issues,
                     cache_control, last_modified, etag, content_length, ttfb,
-                    processing_time, json_ld_raw, json_ld_errors
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    processing_time, json_ld_raw, json_ld_errors,
+                    link_check_only, custom_extraction, analysis
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', rows)
 
             print(f"Saved {len(urls)} URLs to database for crawl {crawl_id}")
@@ -206,6 +244,7 @@ def save_links_batch(crawl_id, links):
                     link.get('source_url'),
                     link.get('target_url'),
                     link.get('anchor_text'),
+                    link.get('anchor_alt'),
                     link.get('is_internal'),
                     link.get('target_domain'),
                     link.get('target_status'),
@@ -224,10 +263,10 @@ def save_links_batch(crawl_id, links):
 
             cursor.executemany('''
                 INSERT INTO crawl_links (
-                    crawl_id, source_url, target_url, anchor_text,
+                    crawl_id, source_url, target_url, anchor_text, anchor_alt,
                     is_internal, target_domain, target_status, placement,
                     rel, nofollow, link_target, in_nav, in_main, in_heading, href
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', rows)
 
             print(f"Saved {len(links)} links to database for crawl {crawl_id}")
@@ -271,7 +310,8 @@ def save_issues_batch(crawl_id, issues):
                     issue.get('docs_url'),
                     issue.get('first_seen_crawl'),
                     issue.get('status', 'open'),
-                    issue.get('accepted_reason')
+                    issue.get('accepted_reason'),
+                    bool(issue.get('at_finish'))
                 )
                 rows.append(row)
 
@@ -279,8 +319,8 @@ def save_issues_batch(crawl_id, issues):
                 INSERT INTO crawl_issues (
                     crawl_id, url, type, category, issue, details,
                     issue_key, check_slug, evidence, how_to_fix, docs_url,
-                    first_seen_crawl, status, accepted_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    first_seen_crawl, status, accepted_reason, at_finish
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', rows)
 
             print(f"Saved {len(issues)} issues to database for crawl {crawl_id}")
@@ -289,6 +329,214 @@ def save_issues_batch(crawl_id, issues):
     except Exception as e:
         print(f"Error saving issues batch: {e}")
         return False
+
+def update_url_analysis(crawl_id, urls, chunk_size=5000, with_linked_from=True):
+    """Rewrite the analysis JSON and linked_from of rows already saved.
+
+    Called once when a crawl finishes. Uses the (crawl_id, url) index and
+    commits per chunk, so a large crawl never holds the write lock for long
+    while request handlers are reading. with_linked_from=False leaves
+    linked_from alone, for a headless crawl whose rows carry none (see
+    rebuild_linked_from).
+    """
+    if not urls:
+        return True
+    try:
+        for start in range(0, len(urls), chunk_size):
+            chunk = urls[start:start + chunk_size]
+            with get_db() as conn:
+                if with_linked_from:
+                    rows = [(_analysis_json(u), json.dumps(u.get('linked_from', [])), crawl_id, u.get('url'))
+                            for u in chunk if u.get('url')]
+                    conn.executemany(
+                        'UPDATE crawled_urls SET analysis = ?, linked_from = ? '
+                        'WHERE crawl_id = ? AND url = ?', rows)
+                else:
+                    rows = [(_analysis_json(u), crawl_id, u.get('url')) for u in chunk if u.get('url')]
+                    conn.executemany(
+                        'UPDATE crawled_urls SET analysis = ? WHERE crawl_id = ? AND url = ?', rows)
+        print(f"Saved crawl analysis for {len(urls)} URLs (crawl {crawl_id})")
+        return True
+    except Exception as e:
+        print(f"Error saving crawl analysis: {e}")
+        return False
+
+
+def complete_link_statuses(crawl_id, chunk_size=5000):
+    """Give saved links the status of a target crawled after they were saved.
+
+    Links are saved in batches as pages are crawled, and a link found before
+    its target was fetched is saved without a status. The crawler backfills
+    the status in memory, but not on the row already written, so a loaded
+    crawl or an API client reading the rows missed those broken links.
+
+    Linear in the crawl's size: the URL -> status map is read once, then the
+    links are walked in id order a chunk at a time and updated by id. Each
+    chunk is its own transaction, so other writers are never locked out for
+    long. (A single correlated UPDATE let SQLite pick the status index and
+    scan every URL for every link: days on a crawl of 55,000 URLs, holding
+    the write lock throughout.)
+    """
+    try:
+        statuses = {}
+        with get_db() as conn:
+            # Newest first, so the earliest row for a URL wins
+            for row in conn.execute(
+                    'SELECT url, status_code FROM crawled_urls INDEXED BY idx_crawled_urls_crawl '
+                    'WHERE crawl_id = ? AND status_code IS NOT NULL ORDER BY id DESC', (crawl_id,)):
+                statuses[row['url']] = row['status_code']
+
+        filled = 0
+        after_id = 0
+        while True:
+            with get_db() as conn:
+                rows = conn.execute(
+                    'SELECT id, target_url, target_status FROM crawl_links INDEXED BY idx_crawl_links_crawl '
+                    'WHERE crawl_id = ? AND id > ? ORDER BY id LIMIT ?',
+                    (crawl_id, after_id, chunk_size)).fetchall()
+                updates = [(statuses[row['target_url']], row['id']) for row in rows
+                           if row['target_status'] is None and row['target_url'] in statuses]
+                if updates:
+                    conn.executemany('UPDATE crawl_links SET target_status = ? WHERE id = ?', updates)
+            filled += len(updates)
+            if len(rows) < chunk_size:
+                break
+            after_id = rows[-1]['id']
+
+        print(f"Filled {filled} link target statuses (crawl {crawl_id})")
+        return True
+    except Exception as e:
+        print(f"Error completing link statuses: {e}")
+        return False
+
+
+def rebuild_linked_from(crawl_id, include_images=False, chunk_size=1000):
+    """Set every saved row's linked_from from the saved links.
+
+    For a headless crawl, which keeps no source pages in memory. Matches the
+    in-memory meaning: the distinct pages linking to the URL with <a>, plus
+    <img> when images are crawled, in the order they were found.
+
+    One lookup per URL on the (crawl_id, target_url) index, committed in
+    chunks. INDEXED BY is needed: left to itself SQLite reads every link of
+    the crawl for every URL through the source index.
+    """
+    try:
+        with get_db() as conn:
+            urls = [row['url'] for row in conn.execute(
+                'SELECT url FROM crawled_urls INDEXED BY idx_crawled_urls_crawl '
+                'WHERE crawl_id = ? ORDER BY id', (crawl_id,))]
+
+        for start in range(0, len(urls), chunk_size):
+            with get_db() as conn:
+                updates = []
+                for url in urls[start:start + chunk_size]:
+                    linked_from = conn.execute('''
+                        SELECT json_group_array(source_url) FROM (
+                            SELECT source_url FROM crawl_links INDEXED BY idx_crawl_links_target
+                            WHERE crawl_id = ? AND target_url = ?
+                              AND (? OR COALESCE(placement, '') != 'image')
+                            GROUP BY source_url
+                            ORDER BY MIN(id)
+                        )
+                    ''', (crawl_id, url, 1 if include_images else 0)).fetchone()[0]
+                    updates.append((linked_from or '[]', crawl_id, url))
+                conn.executemany('UPDATE crawled_urls SET linked_from = ? WHERE crawl_id = ? AND url = ?',
+                                 updates)
+        return True
+    except Exception as e:
+        print(f"Error rebuilding linked_from: {e}")
+        return False
+
+
+class SavedLinks:
+    """A crawl's saved links as an iterable that reads them from the database
+    a chunk at a time, so the crawl analysis can walk every link (it takes two
+    passes) without them all being held in memory. Each link carries only the
+    fields the analysis reads.
+    """
+
+    def __init__(self, crawl_id, chunk_size=5000):
+        self.crawl_id = crawl_id
+        self.chunk_size = chunk_size
+
+    def __iter__(self):
+        after_id = 0
+        while True:
+            with get_db() as conn:
+                rows = conn.execute('''
+                    SELECT id, source_url, target_url, is_internal, target_status, placement
+                    FROM crawl_links WHERE crawl_id = ? AND id > ?
+                    ORDER BY id LIMIT ?
+                ''', (self.crawl_id, after_id, self.chunk_size)).fetchall()
+            for row in rows:
+                yield {
+                    'source_url': row['source_url'],
+                    'target_url': row['target_url'],
+                    'is_internal': bool(row['is_internal']),
+                    'target_status': row['target_status'],
+                    'placement': row['placement'],
+                }
+            if len(rows) < self.chunk_size:
+                return
+            after_id = rows[-1]['id']
+
+
+def crawl_row_count(crawl_id):
+    """How many URL, link and issue rows a saved crawl holds"""
+    with get_db() as conn:
+        return conn.execute('''
+            SELECT (SELECT COUNT(*) FROM crawled_urls WHERE crawl_id = ?)
+                 + (SELECT COUNT(*) FROM crawl_links WHERE crawl_id = ?)
+                 + (SELECT COUNT(*) FROM crawl_issues WHERE crawl_id = ?)
+        ''', (crawl_id, crawl_id, crawl_id)).fetchone()[0]
+
+
+def delete_issues_by_name(crawl_id, issue_names):
+    """Delete a crawl's recomputed issues: those with the given names, and
+    every one the end-of-crawl checks produced (at_finish)."""
+    names = list(issue_names) or ['']
+    try:
+        with get_db() as conn:
+            placeholders = ','.join('?' * len(names))
+            conn.execute(f'DELETE FROM crawl_issues WHERE crawl_id = ? '
+                         f'AND (at_finish = 1 OR issue IN ({placeholders}))',
+                         [crawl_id, *names])
+        return True
+    except Exception as e:
+        print(f"Error deleting issues: {e}")
+        return False
+
+
+def load_compare_rows(crawl_id):
+    """The columns crawl comparison needs, one dict per crawled URL.
+
+    Reads only these columns (never body text, JSON blobs or links), so
+    comparing two large crawls stays cheap.
+    """
+    with get_db() as conn:
+        cursor = conn.execute('''
+            SELECT url, status_code, content_type, is_internal, title, meta_description,
+                   h1, canonical_url, word_count, error_type, link_check_only, analysis
+            FROM crawled_urls WHERE crawl_id = ?
+        ''', (crawl_id,))
+        rows = []
+        for row in cursor:
+            data = dict(row)
+            analysis = _load_analysis(data.pop('analysis', None))
+            data['indexability'] = analysis.get('indexability')
+            data['indexability_status'] = analysis.get('indexability_status')
+            rows.append(data)
+        return rows
+
+
+def load_issue_names(crawl_id):
+    """(url, issue, type) for every issue of a crawl."""
+    with get_db() as conn:
+        cursor = conn.execute('SELECT url, issue, type FROM crawl_issues WHERE crawl_id = ?',
+                              (crawl_id,))
+        return [(r['url'], r['issue'], r['type']) for r in cursor]
+
 
 def save_checkpoint(crawl_id, checkpoint_data):
     """Save queue checkpoint for crash recovery"""
@@ -515,7 +763,7 @@ def load_crawled_urls(crawl_id, limit=None, offset=0):
                              'json_ld', 'analytics', 'images', 'hreflang',
                              'schema_org', 'redirects', 'linked_from',
                              'headings', 'heading_text_issues',
-                             'json_ld_raw', 'json_ld_errors']:
+                             'json_ld_raw', 'json_ld_errors', 'heading_texts']:
                     if url_data.get(field):
                         try:
                             url_data[field] = json.loads(url_data[field])
@@ -527,6 +775,19 @@ def load_crawled_urls(crawl_id, limit=None, offset=0):
                 for field in ['headings', 'heading_text_issues']:
                     if url_data.get(field) is None:
                         url_data[field] = []
+
+                # Rows saved without extraction rules keep no key
+                extraction = url_data.pop('custom_extraction', None)
+                if extraction:
+                    try:
+                        url_data['custom_extraction'] = json.loads(extraction)
+                    except ValueError:
+                        pass
+
+                # Analysis fields go back onto the row as plain keys
+                analysis = _load_analysis(url_data.pop('analysis', None))
+                if analysis:
+                    url_data.update(analysis)
 
                 urls.append(url_data)
 

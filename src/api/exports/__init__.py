@@ -16,9 +16,10 @@ is built by main.py, which passes its own login decorator in, so
 authentication stays defined in one place.
 """
 
-from flask import Blueprint, Response, jsonify, request, session, stream_with_context
+from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from src import crawl_db
+from src.api.crawl_access import accessible_crawl
 from src.api.exports.datasets import DATASETS, filtered
 from src.api.exports.report import report_html, report_markdown, summarise
 from src.api.exports.writers import (BUNDLE_FORMATS, REPORT_FORMATS, ROW_FORMATS,
@@ -35,14 +36,8 @@ def create_blueprint(login_required):
     api = Blueprint('exports', __name__)
 
     def owned_crawl(crawl_id):
-        """The crawl, or (None, error response) when it is not this user's."""
-        crawl = crawl_db.get_crawl_by_id(crawl_id)
-        if not crawl:
-            return None, (jsonify({'success': False, 'error': 'Crawl not found'}), 404)
-        user_id = session.get('user_id')
-        if user_id and crawl.get('user_id') not in (None, user_id):
-            return None, (jsonify({'success': False, 'error': 'Unauthorized'}), 403)
-        return crawl, None
+        """The crawl, or (None, a 404) when it is missing or not this session's."""
+        return accessible_crawl(crawl_id)
 
     @api.route('/api/export/datasets')
     @login_required

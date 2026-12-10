@@ -143,7 +143,16 @@ def init_crawl_tables():
                            'last_modified TEXT', 'etag TEXT',
                            'content_length INTEGER', 'ttfb REAL',
                            'processing_time REAL', 'json_ld_raw TEXT',
-                           'json_ld_errors TEXT']:
+                           'json_ld_errors TEXT',
+                           # From upstream LibreCrawl: link_check_only marks
+                           # rows for external links that were only
+                           # HEAD-checked (not crawled), which the Overview
+                           # leaves out; custom_extraction is JSON {rule name:
+                           # [values]}; body_text and heading_texts feed the
+                           # n-gram analysis; analysis is JSON of ANALYSIS_KEYS
+                           'link_check_only BOOLEAN DEFAULT 0',
+                           'custom_extraction TEXT', 'body_text TEXT',
+                           'heading_texts TEXT', 'analysis TEXT']:
             try:
                 cursor.execute(f'ALTER TABLE crawled_urls ADD COLUMN {column_def}')
             except sqlite3.OperationalError:
@@ -158,6 +167,7 @@ def init_crawl_tables():
                 source_url TEXT NOT NULL,
                 target_url TEXT NOT NULL,
                 anchor_text TEXT,
+                anchor_alt TEXT,
 
                 is_internal BOOLEAN,
                 target_domain TEXT,
@@ -182,7 +192,9 @@ def init_crawl_tables():
         # link sits, so internal-linking reports can weight links by context
         for column_def in ['rel TEXT', 'nofollow BOOLEAN', 'link_target TEXT',
                            'in_nav BOOLEAN', 'in_main BOOLEAN', 'in_heading BOOLEAN',
-                           'href TEXT']:
+                           'href TEXT',
+                           # alt text of an image-only link (upstream)
+                           'anchor_alt TEXT']:
             try:
                 cursor.execute(f'ALTER TABLE crawl_links ADD COLUMN {column_def}')
             except sqlite3.OperationalError:
@@ -237,7 +249,11 @@ def init_crawl_tables():
 
         # Migration: the richer issue shape (stable id, check slug, evidence,
         # fix hint, regression tracking) on databases created before it
-        for column_def in ['issue_key TEXT', 'check_slug TEXT', 'evidence TEXT',
+        # at_finish marks issues the end-of-crawl checks produced, so a
+        # resumed crawl can drop and recompute them instead of saving each
+        # one a second time
+        for column_def in ['at_finish BOOLEAN DEFAULT 0',
+                           'issue_key TEXT', 'check_slug TEXT', 'evidence TEXT',
                            'how_to_fix TEXT', 'docs_url TEXT',
                            'first_seen_crawl INTEGER', "status TEXT DEFAULT 'open'",
                            'accepted_reason TEXT']:

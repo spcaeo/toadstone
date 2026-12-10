@@ -93,7 +93,22 @@ async def collect(page, config=None):
         return {'error': f'axe-core is not installed at {AXE_PATH}'}
 
     try:
-        await page.add_script_tag(content=source)
+        # evaluate, not add_script_tag: the latter injects an inline
+        # <script>, which any `script-src` without 'unsafe-inline' refuses -
+        # so on a site with a strict CSP axe never loaded and every page
+        # reported "the accessibility engine could not run" instead of its
+        # findings. 223 pages of one pre-launch build did exactly that.
+        #
+        # Playwright offers bypass_csp for this, and it is the wrong tool
+        # here: it also lets the page's OWN blocked scripts run, so the
+        # render stops matching what a reader gets and every other rendered
+        # check starts measuring a page nobody sees. Measured on a fixture
+        # with a strict CSP: enforced, the page's inline script is blocked
+        # and three violations are visible; with bypass_csp it runs and none
+        # are. `evaluate` runs over the debugger protocol instead, which the
+        # page's CSP does not govern, so the 553KB of axe loads in about
+        # 50ms with the policy left fully in force.
+        await page.evaluate(source)
         raw = await page.evaluate(
             """async (tags) => {
                  if (!window.axe) return {error: 'axe did not load'};

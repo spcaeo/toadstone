@@ -1168,13 +1168,15 @@ const ISSUE_SEVERITIES = ['all', 'error', 'warning', 'info'];
 const FILTER_GROUPS = {
     scope: ['internal', 'external'],
     status: ['2xx', '3xx', '4xx', '5xx', 'no_response'],
-    content: ['html', 'css', 'js', 'images']
+    content: ['html', 'css', 'js', 'images'],
+    indexability: ['indexable', 'non_indexable']
 };
 
 const FILTER_LABELS = {
     internal: 'Internal', external: 'External',
     '2xx': '2xx', '3xx': '3xx', '4xx': '4xx', '5xx': '5xx', no_response: 'No response',
-    html: 'HTML', css: 'CSS', js: 'JavaScript', images: 'Images'
+    html: 'HTML', css: 'CSS', js: 'JavaScript', images: 'Images',
+    indexable: 'Indexable', non_indexable: 'Non-Indexable'
 };
 
 // The name a rail facet filters on, or null if this is not a rail facet
@@ -1324,6 +1326,11 @@ function matchesFilterName(url, name) {
             return (url.content_type || '').toLowerCase().includes('javascript');
         case 'images':
             return (url.content_type || '').toLowerCase().includes('image');
+        // Set by the end-of-crawl analysis; rows still crawling match neither
+        case 'indexable':
+            return url.indexability === 'Indexable';
+        case 'non_indexable':
+            return url.indexability === 'Non-Indexable';
         default:
             return true;
     }
@@ -1405,7 +1412,9 @@ function updateFilterCounts() {
         html: 0,
         css: 0,
         js: 0,
-        images: 0
+        images: 0,
+        indexable: 0,
+        non_indexable: 0
     };
 
     crawlState.urls.forEach(url => {
@@ -1427,6 +1436,9 @@ function updateFilterCounts() {
         else if (contentType.includes('css')) counts.css++;
         else if (contentType.includes('javascript')) counts.js++;
         else if (contentType.includes('image')) counts.images++;
+
+        if (url.indexability === 'Indexable') counts.indexable++;
+        else if (url.indexability === 'Non-Indexable') counts.non_indexable++;
     });
 
     // Update DOM
@@ -1511,6 +1523,8 @@ function getStatusCodeText(statusCode, errorType) {
             case 'ssl_error':           return 'SSL/TLS Error';
             case 'connection_error':    return 'Connection Error';
             case 'file_too_large':      return 'Skipped (file too large)';
+            case 'redirect_loop':       return 'Redirect Loop';
+            case 'blocked_by_robots':   return 'Blocked by robots.txt';
             default:                    return 'No Response';
         }
     } else {

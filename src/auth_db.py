@@ -104,6 +104,16 @@ def init_db():
         except:
             pass  # Column already exists
 
+        # Zoho account ID, set for users who sign in with Zoho OAuth
+        try:
+            cursor.execute("ALTER TABLE users ADD COLUMN zoho_id TEXT")
+        except:
+            pass  # Column already exists
+        cursor.execute('''
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_zoho_id
+            ON users(zoho_id)
+        ''')
+
         print("Database initialized successfully")
 
     # Initialize crawl persistence tables
@@ -171,7 +181,7 @@ def create_user(username, email, password):
                 VALUES (?, ?, ?, 0)
             ''', (username, email, password_hash))
 
-            return True, "Registration successful! Please wait for admin verification.", cursor.lastrowid
+            return True, "Account created.", cursor.lastrowid
 
     except sqlite3.IntegrityError as e:
         if 'username' in str(e):
@@ -182,10 +192,28 @@ def create_user(username, email, password):
         print(f"Registration error: {e}")
         return False, "An error occurred during registration", None
 
-def authenticate_user(username, password):
+UNVERIFIED_EMAIL_MESSAGE = (
+    "Please verify your email address first: check your inbox (and spam folder) "
+    "for the link we sent. Registering again with the same email sends a new one."
+)
+
+UNVERIFIED_NO_EMAIL_MESSAGE = (
+    "Your account hasn't been approved yet. This LibreCrawl server can't send "
+    "verification emails, so whoever runs it needs to approve the account "
+    "(python manage.py approve <username>)."
+)
+
+
+def authenticate_user(username, password, email_configured=True):
     """
     Authenticate a user login attempt
     Returns (success, message, user_data)
+
+    email_configured: whether this server can send verification emails. When it
+    can't, an unverified account can only be approved by an admin, so if the
+    instance has no admin yet, the account logging in claims it (see
+    claim_first_admin). That un-sticks self-hosted installs where the owner
+    registered before this existed.
     """
     try:
         with get_db() as conn:
@@ -205,10 +233,19 @@ def authenticate_user(username, password):
             if not verify_password(password, user['password_hash']):
                 return False, "Invalid username or password", None
 
-            # Check if user is verified
-            if user['verified'] != 1:
-                return False, "Account not verified yet. Please wait for admin approval.", None
+        # Check if user is verified
+        tier = user['tier']
+        if user['verified'] != 1:
+            if email_configured:
+                return False, UNVERIFIED_EMAIL_MESSAGE, None
+            if not claim_first_admin(user['id']):
+                return False, UNVERIFIED_NO_EMAIL_MESSAGE, None
+            tier = 'admin'
+            print(f"No admin account existed and email is not configured: "
+                  f"'{user['username']}' is now the admin of this instance")
 
+        with get_db() as conn:
+            cursor = conn.cursor()
             # Update last login time
             cursor.execute('''
                 UPDATE users
@@ -220,7 +257,7 @@ def authenticate_user(username, password):
                 'id': user['id'],
                 'username': user['username'],
                 'email': user['email'],
-                'tier': user['tier'] or 'guest'
+                'tier': tier or 'guest'
             }
 
             return True, "Login successful", user_data
@@ -277,6 +314,54 @@ def verify_user(user_id):
     except Exception as e:
         print(f"Error verifying user: {e}")
         return False, str(e)
+
+# Accounts the app creates for itself in local mode (local@localhost) and
+# skip-auth mode (<name>@skipauth.local) are admins nobody can log in to with a
+# password, so they don't count as "this instance already has an admin".
+_SYNTHETIC_ADMIN_EMAIL_PATTERNS = ('%@localhost', '%@skipauth.local')
+
+
+def has_admin(exclude_user_id=None):
+    """True if a verified admin account exists that a person can log in to."""
+    with get_db() as conn:
+        return _has_admin(conn.cursor(), exclude_user_id)
+
+
+def _has_admin(cursor, exclude_user_id=None):
+    cursor.execute('''
+        SELECT 1 FROM users
+        WHERE tier = 'admin' AND verified = 1
+          AND email NOT LIKE ? AND email NOT LIKE ?
+          AND id != ?
+        LIMIT 1
+    ''', (*_SYNTHETIC_ADMIN_EMAIL_PATTERNS, exclude_user_id if exclude_user_id is not None else -1))
+    return cursor.fetchone() is not None
+
+
+def claim_first_admin(user_id):
+    """
+    Make `user_id` a verified admin if the instance has no admin yet.
+
+    Self-hosted installs without SMTP can't verify anyone by email, and there is
+    no admin UI, so without this the owner's own account is stuck unverified on
+    the guest tier forever. Only the first account gets this: the check and the
+    update run under one write lock, so two simultaneous registrations can't
+    both become admin. Callers only use it when email is NOT configured, so
+    servers that verify by email (e.g. a public instance) are unaffected.
+
+    Returns True if the user was promoted.
+    """
+    try:
+        with get_db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            cursor = conn.cursor()
+            if _has_admin(cursor, exclude_user_id=user_id):
+                return False
+            cursor.execute("UPDATE users SET verified = 1, tier = 'admin' WHERE id = ?", (user_id,))
+            return cursor.rowcount == 1
+    except Exception as e:
+        print(f"Error claiming first admin: {e}")
+        return False
 
 def save_user_settings(user_id, settings_dict):
     """Save settings for a user (stores as JSON)"""
@@ -557,3 +642,62 @@ def get_user_by_email(email):
     except Exception as e:
         print(f"Error fetching user by email: {e}")
         return None
+
+def get_or_create_zoho_user(zoho_id, email, display_name, default_tier='user', allow_create=True):
+    """
+    Find the user for a Zoho account, linking or creating one as needed.
+
+    Lookup order: an account already linked to this Zoho ID, then an existing
+    account with the same (Zoho-verified) email, which gets linked. Otherwise a
+    new verified account is created when allow_create is set.
+    Returns (success, message, user_data)
+    """
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute('SELECT id, username, email, tier FROM users WHERE zoho_id = ?', (zoho_id,))
+            user = cursor.fetchone()
+
+            if not user and email:
+                cursor.execute('SELECT id, username, email, tier FROM users WHERE email = ? COLLATE NOCASE', (email,))
+                user = cursor.fetchone()
+                if user:
+                    # Zoho has verified the email, so the account counts as verified
+                    cursor.execute('UPDATE users SET zoho_id = ?, verified = 1 WHERE id = ?', (zoho_id, user['id']))
+
+            if not user:
+                if not allow_create:
+                    return False, "No LibreCrawl account is linked to this Zoho account", None
+
+                # Build a unique username from the display name or email
+                base = (display_name or email.split('@')[0]).strip()
+                base = ''.join(c for c in base if c.isalnum() or c in '._-')[:40] or 'zoho_user'
+                if len(base) < 3:
+                    base = f'{base}_zoho'
+                username = base
+                suffix = 1
+                while cursor.execute('SELECT 1 FROM users WHERE username = ?', (username,)).fetchone():
+                    suffix += 1
+                    username = f'{base}{suffix}'
+
+                # Nobody knows this password, so password login stays unusable
+                password_hash = hash_password(secrets.token_urlsafe(32))
+                cursor.execute('''
+                    INSERT INTO users (username, email, password_hash, verified, tier, zoho_id)
+                    VALUES (?, ?, ?, 1, ?, ?)
+                ''', (username, email, password_hash, default_tier, zoho_id))
+                user = {'id': cursor.lastrowid, 'username': username, 'email': email, 'tier': default_tier}
+
+            cursor.execute('UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?', (user['id'],))
+
+            user_data = {
+                'id': user['id'],
+                'username': user['username'],
+                'email': user['email'],
+                'tier': user['tier'] or 'guest'
+            }
+            return True, "Login successful", user_data
+
+    except Exception as e:
+        print(f"Zoho login error: {e}")
+        return False, "An error occurred during Zoho login", None

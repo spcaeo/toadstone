@@ -35,6 +35,7 @@ import re
 from collections import defaultdict
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+from src.core import crawl_origin
 from src.utils.issue_factory import make_issue
 from src.utils.url_params import DEFAULT_TRACKING_PARAMS, strip_tracking_params
 
@@ -80,6 +81,13 @@ def header_issues(pages, links, base_url, config=None):
     links = [link for link in (links or []) if isinstance(link, dict)]
     served = [page for page in pages if _served(page)]
     judgeable = [page for page in served if _headers(page) is not None]
+
+    # rel=next on a staging copy names production, so a chain that is intact
+    # looks broken. technical_checks owns the notice that explains it; this
+    # pass only has to stop reporting the fault.
+    if crawl_origin.declared_origin(served, base_url):
+        cfg['skip_checks'] = frozenset(set(cfg['skip_checks'])
+                                       | crawl_origin.HOST_DEPENDENT_CHECKS)
 
     issues = []
 

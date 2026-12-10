@@ -29,14 +29,16 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_LINES = 500_000
 
 
-def create_blueprint(login_required, load_crawl_pages, save_crawl_issues=None):
+def create_blueprint(login_required, load_crawl_pages, save_crawl_issues=None,
+                     may_see_crawl=None):
     """Build the blueprint.
 
     `load_crawl_pages(crawl_id)` returns the crawled rows for a crawl, or an
     empty list. `save_crawl_issues(crawl_id, issues)` writes findings onto a
     crawl, and is optional: without it the route still answers, it simply
     cannot keep what it found. Both are injected so this file never imports
-    the database directly and can be tested with stubs.
+    the database directly and can be tested with stubs. `may_see_crawl(crawl_id)`
+    says whether this session may read that crawl; one it may not answers 404.
     """
     api = Blueprint('logs', __name__)
 
@@ -81,6 +83,8 @@ def create_blueprint(login_required, load_crawl_pages, save_crawl_issues=None):
         lines = text.splitlines()[:MAX_LINES]
 
         crawl_id = request.form.get('crawl_id', type=int)
+        if crawl_id and may_see_crawl is not None and not may_see_crawl(crawl_id):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
         pages = load_crawl_pages(crawl_id) if crawl_id else []
         base_url = ''
         for page in pages:

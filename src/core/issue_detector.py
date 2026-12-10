@@ -3,7 +3,7 @@ import re
 import threading
 from collections import defaultdict
 from fnmatch import fnmatch
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlsplit, urlunparse
 
 from src.core.duplication import (
     DUPLICATION_EXAMPLES_PER_PAGE,
@@ -11,6 +11,8 @@ from src.core.duplication import (
     DuplicationDetector,
 )
 from src.core import http_status
+from src.core.crawl_analysis import (canonical_target, canonical_targets,
+                                     noindex_source, nofollow_source)
 from src.utils.issue_factory import make_issue
 from src.utils.url_params import (
     DEFAULT_TRACKING_PARAMS,
@@ -131,6 +133,41 @@ def _number(value, default=0):
         return default
 
 
+def matches_exclusion_pattern(url, pattern):
+    """Whether a URL matches one issue exclusion pattern.
+
+    /path or *glob matches the path, ?param=* a query parameter, a bare
+    domain that domain and its subdomains, and domain/path* the domain plus
+    path. * is a wildcard; without one a pattern matches as a prefix.
+    """
+    pattern = (pattern or '').strip()
+    try:
+        parts = urlsplit(url or '')
+        host = (parts.hostname or '').lower()
+    except ValueError:
+        return False  # unparseable (e.g. a broken IPv6 host): nothing to match
+    if not pattern:
+        return False
+    if pattern.startswith('?'):
+        return any(_glob_match(f'?{param}', pattern) for param in parts.query.split('&') if param)
+    if pattern.startswith(('/', '*')):
+        return _glob_match(parts.path, pattern)
+
+    pattern = re.sub(r'^https?://', '', pattern, flags=re.IGNORECASE)
+    if '/' not in pattern:
+        domain = pattern.lower()
+        return host == domain or host.endswith('.' + domain)
+    pattern_host, pattern_path = pattern.split('/', 1)
+    return _glob_match(f'{host}/{parts.path.lstrip("/")}', f'{pattern_host.lower()}/{pattern_path}')
+
+
+def _glob_match(text, pattern):
+    """* is a wildcard and ? is literal, since query patterns start with one."""
+    if '*' in pattern:
+        return fnmatch(text, pattern.replace('?', '[?]'))
+    return text.startswith(pattern)
+
+
 class IssueDetector:
     """Detects SEO and technical issues in crawled pages"""
 
@@ -204,6 +241,36 @@ class IssueDetector:
         with self.issues_lock:
             self.detected_issues.extend(as_standard_issue(issue) for issue in issues)
 
+    def _appears_in_search_result(self, result):
+        """True when this page can show up as a search result at all.
+
+        Two kinds of page cannot. One carrying `noindex` has been taken out of
+        the index deliberately. One naming a different URL as its canonical has
+        declared itself the copy, and the canonical target is what gets shown.
+
+        Checks whose whole rationale is the look of a search snippet - the
+        length and pixel width of a title or description - have nothing to
+        measure on such a page, and `no_structured_data` is asking it to earn
+        index placement it has declined. Crawl 142 of one pre-launch build
+        raised 68 findings of this shape against configuration that was right:
+        12 asking de-indexed archives for schema, 16 reporting their own
+        noindex at error severity, 40 reporting a working consolidation.
+
+        Reader-facing faults are NOT gated on this. A missing title is the
+        browser tab and WCAG 2.4.2, thin content is still thin, and a broken
+        image is still broken: those pages are served to people whatever the
+        robots directive says.
+        """
+        robots = (result.get('robots') or '').lower()
+        # `none` is `noindex, nofollow`. A substring test for "noindex" misses
+        # it, and misses it silently - the page looks indexable to every check.
+        if 'noindex' in robots or 'none' in {d.strip() for d in robots.split(',')}:
+            return False
+        canonical = (result.get('canonical_url') or '').strip()
+        if canonical and self._alias_key(canonical) != self._alias_key(result.get('url', '')):
+            return False
+        return True
+
     def _check_title_issues(self, result, issues):
         """Check for title-related issues"""
         url = result.get('url', '')
@@ -217,6 +284,8 @@ class IssueDetector:
                 'issue': 'Missing Title Tag',
                 'details': 'Page has no title tag'
             })
+        elif not self._appears_in_search_result(result):
+            return  # no snippet to be too long or too short for
         elif len(title) > 60:
             issues.append({
                 'url': url,
@@ -234,6 +303,16 @@ class IssueDetector:
                 'details': f"Title is {len(title)} characters (recommended: 30-60)"
             })
 
+        if (result.get('title_count') or 0) > 1:
+            issues.append({
+                'url': url,
+                'type': 'warning',
+                'category': 'SEO',
+                'issue': 'Multiple Title Tags',
+                'details': f"Page has {result['title_count']} <title> tags in <head>; "
+                           f"search engines may pick either"
+            })
+
     def _check_meta_description_issues(self, result, issues):
         """Check for meta description issues"""
         url = result.get('url', '')
@@ -247,6 +326,8 @@ class IssueDetector:
                 'issue': 'Missing Meta Description',
                 'details': 'Page has no meta description'
             })
+        elif not self._appears_in_search_result(result):
+            return  # no snippet to be too long or too short for
         elif len(meta_desc) > 160:
             issues.append({
                 'url': url,
@@ -262,6 +343,15 @@ class IssueDetector:
                 'category': 'SEO',
                 'issue': 'Meta Description Too Short',
                 'details': f"Description is {len(meta_desc)} characters (recommended: 120-160)"
+            })
+
+        if (result.get('meta_description_count') or 0) > 1:
+            issues.append({
+                'url': url,
+                'type': 'warning',
+                'category': 'SEO',
+                'issue': 'Multiple Meta Descriptions',
+                'details': f"Page has {result['meta_description_count']} meta description tags"
             })
 
     def _check_heading_issues(self, result, issues):
@@ -315,6 +405,12 @@ class IssueDetector:
                               'Could not establish a secure connection (certificate or TLS issue).'),
                 'connection_error': ('Connection Error',
                                      'Could not connect to the server.'),
+                'redirect_loop': ('Redirect Loop',
+                                  'The URL redirects too many times and never resolves.'),
+                # List mode fetches listed URLs as given, so robots.txt is
+                # checked at fetch time and the row says why it is empty
+                'blocked_by_robots': ('Blocked by robots.txt',
+                                      'robots.txt disallows this URL, so it was not fetched.'),
             }
             if error_type and error_type != 'file_too_large':
                 title, default_details = error_label_map.get(
@@ -322,7 +418,8 @@ class IssueDetector:
                 )
                 issues.append({
                     'url': url,
-                    'type': 'error',
+                    # Blocked is what the site asked for, not a failure
+                    'type': 'info' if error_type == 'blocked_by_robots' else 'error',
                     'category': 'Technical',
                     'issue': title,
                     'details': result.get('error') or default_details
@@ -367,16 +464,53 @@ class IssueDetector:
                 'issue': 'Missing Canonical URL',
                 'details': 'Page has no canonical URL specified'
             })
-        elif self._alias_key(canonical_url) != self._alias_key(url):
-            # A canonical that only drops tracking parameters (or differs by a
-            # trailing slash / fragment) points at this very page and is right.
+        elif (canonical_target(result)
+              and self._alias_key(canonical_target(result))
+              != self._alias_key(result.get('redirected_to') or url)):
+            # The target is resolved against the page and normalised first,
+            # so a relative canonical naming the page itself is not
+            # "different"; a canonical that only drops tracking parameters
+            # (or differs by a trailing slash / fragment) points at this very
+            # page and is right. Several disagreeing canonicals resolve to no
+            # target: that is Conflicting Canonicals below, not this.
             issues.append({
                 'url': url,
-                'type': 'warning',
+                # Where a page points is a fact; whether it is wrong depends on
+                # the target. canonical_chain, canonical_to_redirect,
+                # canonical_to_noindex, canonical_to_error and
+                # canonical_cross_domain judge that, with a page set this
+                # one-page check does not have. 40 findings of crawl 142 were
+                # author archives correctly consolidated page N to page N.
+                'type': 'info',
                 'category': 'Technical',
                 'issue': 'Canonical URL Different',
-                'details': f"Canonical points to: {canonical_url}"
+                'details': f"Canonical points to: {canonical_target(result)}"
             })
+
+        # Several canonical declarations (HTML tags and/or Link headers)
+        count = result.get('canonical_count') or 0
+        if count > 1:
+            targets = canonical_targets(result)
+            sources = 'tags' if not result.get('canonical_header') else 'tags/headers'
+            if len(targets) > 1:
+                shown = ', '.join(targets[:3]) + (f' (+{len(targets) - 3} more)' if len(targets) > 3 else '')
+                issues.append({
+                    'url': url,
+                    'type': 'error',
+                    'category': 'Technical',
+                    'issue': 'Conflicting Canonicals',
+                    'details': f"{count} canonical {sources} name {len(targets)} different URLs, "
+                               f"so search engines ignore all of them: {shown}"
+                })
+            else:
+                issues.append({
+                    'url': url,
+                    'type': 'info',
+                    'category': 'Technical',
+                    'issue': 'Multiple Canonical Tags',
+                    'details': f"{count} canonical {sources}, all naming "
+                               f"{targets[0] if targets else 'no valid URL'}; one is enough"
+                })
 
     def _check_mobile_issues(self, result, issues):
         """Check for mobile optimization issues"""
@@ -453,6 +587,8 @@ class IssueDetector:
         """Check for structured data issues"""
         url = result.get('url', '')
 
+        if not self._appears_in_search_result(result):
+            return
         if not result.get('json_ld') and not result.get('schema_org'):
             issues.append({
                 'url': url,
@@ -505,24 +641,31 @@ class IssueDetector:
     def _check_indexability_issues(self, result, issues):
         """Check for indexability issues"""
         url = result.get('url', '')
-        robots = result.get('robots', '').lower()
+        where = {'meta': 'robots meta tag', 'header': 'X-Robots-Tag HTTP header'}
 
-        if 'noindex' in robots:
+        source = noindex_source(result)
+        if source:
             issues.append({
                 'url': url,
-                'type': 'error',
+                # Stated, not faulted: a site owner who de-indexes 16 list
+                # archives has applied a fix, not caused 16 errors. The error
+                # worth raising is the contradiction, and sitemap_url_noindex
+                # raises it when the sitemap submits the URL anyway.
+                'type': 'info',
                 'category': 'Indexability',
                 'issue': 'Noindex Tag Present',
-                'details': 'Page is BLOCKED from search engines - has noindex directive'
+                'details': f'Page is BLOCKED from search engines - noindex in the {where[source]}'
             })
 
-        if 'nofollow' in robots:
+        source = nofollow_source(result)
+        if source:
             issues.append({
                 'url': url,
                 'type': 'error',
                 'category': 'Indexability',
                 'issue': 'Nofollow Tag Present',
-                'details': 'Links on this page are NOT followed by search engines - has nofollow directive'
+                'details': f'Links on this page are NOT followed by search engines - '
+                           f'nofollow in the {where[source]}'
             })
 
     def _check_broken_image_issues(self, result, issues):
@@ -532,6 +675,8 @@ class IssueDetector:
         for img in broken_images:
             status = img.get('status', 0)
             img_url = img.get('url', '')
+            if self._should_exclude(img_url):
+                continue
             if status == 0:
                 issues.append({
                     'url': url,
@@ -708,17 +853,7 @@ class IssueDetector:
 
     def _should_exclude(self, url):
         """Check if URL should be excluded from issue detection"""
-        parsed = urlparse(url)
-        path = parsed.path
-
-        for pattern in self.exclusion_patterns:
-            if '*' in pattern:
-                if fnmatch(path, pattern):
-                    return True
-            elif path == pattern or path.startswith(pattern.rstrip('*')):
-                return True
-
-        return False
+        return any(matches_exclusion_pattern(url, pattern) for pattern in self.exclusion_patterns)
 
     def _get_status_code_message(self, status_code):
         """Get descriptive message for HTTP status codes"""

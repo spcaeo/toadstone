@@ -19,6 +19,10 @@ Each test pins down a property of the main-text duplicate pass:
   5. a page saved before main text was stored still reports duplicates
      through the title/description/H1 fallback
   6. a 300-page templated site is scored well inside the time budget
+  7. a page that canonicalises elsewhere is neither reported nor cited as
+     another page's duplicate, while real duplicates still are
+  8. a noindex page is left out the same way, while two indexable pages with
+     the same copy are still reported
 """
 import os
 import re
@@ -61,7 +65,7 @@ def result(name, ok, detail=''):
 
 
 def page(url, body, chrome=CHROME_A, footer=FOOTER_A, title='Page', description='',
-         canonical=None):
+         canonical=None, robots=''):
     """One crawl result, with its main text extracted exactly as a crawl does."""
     markup = (f'<html><head><title>{title}</title>'
               f'<meta name="description" content="{description}"></head>'
@@ -75,6 +79,7 @@ def page(url, body, chrome=CHROME_A, footer=FOOTER_A, title='Page', description=
         'meta_description': description,
         'h1': BeautifulSoup(body, 'html.parser').find('h1').get_text() if '<h1>' in body else '',
         'canonical_url': canonical or '',
+        'robots': robots,
     }
     SEOExtractor.extract_main_text(soup, row)
     row['word_count'] = row['main_word_count']
@@ -349,6 +354,120 @@ def test_identical_bodies_behind_a_query_string_are_aliases():
            len(real) == 2, str(len(real)))
 
 
+def test_a_page_canonicalising_away_is_not_a_duplicate():
+    """A page that names another URL as its canonical has declared itself the
+    copy. Measured on a 464-page crawl: 38 of 80 duplicate rows sat on such a
+    page, and 16 more named only such pages as their duplicates.
+
+    Both halves matter. The declared duplicate must not be reported, and it
+    must not be offered as a self-canonical page's duplicate either: that pair
+    cannot be acted on from either side, because the side that would be
+    changed has already been pointed at the original.
+    """
+    body = BODY_WIDGETS + '<p>' + ('The same copy on each of these pages. ' * 10) + '</p>'
+    original = page('https://acme.test/widgets', body, title='Widgets',
+                    canonical='https://acme.test/widgets')
+    declared_copy = page('https://acme.test/products/widgets', body, title='Widgets',
+                         canonical='https://acme.test/widgets-hub')
+    _, issues = duplicates([original, declared_copy])
+
+    result('canonicalises away: the declared duplicate is not reported',
+           not [i for i in issues if i['url'] == declared_copy['url']],
+           str([i['url'] for i in issues]))
+    result('canonicalises away: with only that peer, nothing is reported at all',
+           not issues, str([i['url'] for i in issues]))
+
+    # A genuine cluster alongside it still fires, and never names the copy.
+    twin = page('https://acme.test/widgets-uk', body, title='Widgets UK',
+                canonical='https://acme.test/widgets-uk')
+    _, cluster = duplicates([original, declared_copy, twin])
+    flagged = sorted(i['url'] for i in cluster)
+    cited = [url for i in cluster for url in i['evidence'].get('related_urls', [])]
+
+    result('canonicalises away: the two self-canonical pages are still reported',
+           flagged == [original['url'], twin['url']], str(flagged))
+    result('canonicalises away: a declared duplicate is never cited as a peer',
+           declared_copy['url'] not in cited, str(sorted(set(cited))))
+
+
+def test_self_canonical_locale_twins_outside_an_hreflang_set_are_duplicates():
+    """Two locales of one page that never declare each other are two pages.
+
+    Both suppressions have to stay narrow: hreflang only excuses a pair when
+    the set really exists, and a canonical only excuses a page when it names
+    somewhere else. Identical copy under two self-canonical locale paths with
+    no hreflang between them is the duplicate this check exists for.
+    """
+    body = BODY_GRIPPLES + '<p>' + ('Identical copy under two locale paths. ' * 10) + '</p>'
+
+    def site(with_hreflang):
+        rows = [page('https://acme.test/blog', body, title='Blog',
+                     canonical='https://acme.test/blog'),
+                page('https://acme.test/en-us/blog', body, title='Blog',
+                     canonical='https://acme.test/en-us/blog')]
+        if with_hreflang:
+            pair = [{'hreflang': 'en-ca', 'href': rows[0]['url']},
+                    {'hreflang': 'en-us', 'href': rows[1]['url']}]
+            for row in rows:
+                row['hreflang'] = pair
+        return rows
+
+    _, undeclared = duplicates(site(False))
+    result('locale twins: self-canonical twins with no hreflang are duplicates',
+           len(undeclared) == 2, str([i['url'] for i in undeclared]))
+
+    _, declared = duplicates(site(True))
+    result('locale twins: declared hreflang alternates are still not duplicates',
+           not declared, str([i['url'] for i in declared]))
+
+
+def test_a_noindex_page_is_not_a_duplicate():
+    """A page that has taken itself out of the index cannot compete with
+    another page in a search result, so it is not a duplicate of one.
+
+    Reported by a site owner who made 16 list archives `noindex,follow`
+    because the archives are copies of the blog index - the fix Google asks
+    for. Of the 28 duplicate_content rows that came back, every one involved
+    a noindex page and none was between two indexable pages.
+
+    Both halves matter, as with the canonical skip: the noindex page must not
+    be reported, and it must not be offered as an indexable page's duplicate
+    either, because the side that would be changed is already out of the
+    index.
+    """
+    body = BODY_WIDGETS + '<p>' + ('The same copy on each of these pages. ' * 10) + '</p>'
+    index = page('https://acme.test/blog', body, title='Blog')
+    noindexed = page('https://acme.test/blog/page/2', body, title='Blog',
+                     robots='noindex,follow')
+    _, issues = duplicates([index, noindexed])
+
+    result('noindex: the noindex page is not reported',
+           not [i for i in issues if i['url'] == noindexed['url']],
+           str([i['url'] for i in issues]))
+    result('noindex: with only that peer, nothing is reported at all',
+           not issues, str([i['url'] for i in issues]))
+
+    # A genuine pair alongside it still fires, and never names the noindex one.
+    twin = page('https://acme.test/articles', body, title='Articles')
+    _, cluster = duplicates([index, noindexed, twin])
+    flagged = sorted(i['url'] for i in cluster)
+    cited = [url for i in cluster for url in i['evidence'].get('related_urls', [])]
+
+    result('noindex: the two indexable pages are still reported',
+           flagged == sorted([index['url'], twin['url']]), str(flagged))
+    result('noindex: a noindex page is never cited as a duplicate',
+           noindexed['url'] not in cited, str(sorted(set(cited))))
+
+    # An explicit index,follow and no robots value at all are both the
+    # ordinary case, and the check this test is about must still do its job.
+    for label, robots in (('index,follow', 'index, follow'), ('no robots value', '')):
+        _, live = duplicates([
+            page('https://acme.test/blog', body, title='Blog', robots=robots),
+            page('https://acme.test/articles', body, title='Articles', robots=robots)])
+        result(f'noindex: two indexable pages ({label}) are still duplicates',
+               len(live) == 2, str([i['url'] for i in live]))
+
+
 def test_session_ids_are_stripped_like_campaign_parameters():
     from src.utils.url_params import strip_tracking_params, tracking_params_in
     for url, expected in (
@@ -366,6 +485,29 @@ def test_session_ids_are_stripped_like_campaign_parameters():
            str(tracking_params_in('https://site.test/p?PHPSESSID=abc')))
 
 
+def test_robots_none_is_noindex_here_too():
+    """This module keeps its own copy of the noindex test, so pin it here.
+
+    `none` means `noindex, nofollow`, and the substring test this started as
+    did not see it. Three modules hold an identical copy of the predicate -
+    technical_checks, sitemap_audit and this one - so a widening that reaches
+    only two of them is the kind of half-fix that looks done.
+    """
+    body = BODY_WIDGETS + '<p>' + ('The same copy on each of these pages. ' * 10) + '</p>'
+    index = page('https://acme.test/blog', body, title='Blog')
+    noned = page('https://acme.test/blog/page/2', body, title='Blog', robots='none')
+    _, issues = duplicates([index, noned])
+    result('robots none: not reported as a duplicate', not issues,
+           str([i['url'] for i in issues]))
+
+    # The opposite: a value that merely starts with "none" is not a noindex.
+    other = page('https://acme.test/blog/page/3', body, title='Blog',
+                 robots='nonetheless')
+    _, issues = duplicates([index, other])
+    result('robots none: "nonetheless" is still judged', bool(issues),
+           'a stray value was read as noindex')
+
+
 TESTS = (
     test_identical_bodies_behind_a_query_string_are_aliases,
     test_session_ids_are_stripped_like_campaign_parameters,
@@ -377,6 +519,10 @@ TESTS = (
     test_pages_without_main_text_use_the_metadata_fallback,
     test_templated_site_of_300_pages_is_fast,
     test_min_similarity_is_configurable,
+    test_a_page_canonicalising_away_is_not_a_duplicate,
+    test_self_canonical_locale_twins_outside_an_hreflang_set_are_duplicates,
+    test_a_noindex_page_is_not_a_duplicate,
+    test_robots_none_is_noindex_here_too,
 )
 
 

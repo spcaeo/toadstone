@@ -440,6 +440,49 @@ def test_crawled_pages_missing_from_the_sitemap():
            not any(i['url'] == f'{DIRTY}/logo.png' for i in issues))
 
 
+def test_a_canonicalised_variant_is_not_a_coverage_gap():
+    """A crawled URL that canonicalises away is not a missing sitemap entry.
+
+    `/contact-us/?service=customization` canonicalising to `/contact-us/` has
+    declared itself a duplicate, so the sitemap is right not to list it -
+    fourteen of them were reported as coverage gaps on a healthy build. The
+    skip was already here but tested for 'elsewhere' only, and these classify
+    as 'variant' because the comparison drops the query string.
+
+    The two tests at the bottom are the ones worth having: a page genuinely
+    absent from the sitemap must still be a gap, and a listed URL whose
+    canonical is a variant of itself must still be a mismatch - 'variant' is
+    disqualifying here and reportable there, and the fix must not merge them.
+    """
+    entries = {'https://s/contact-us/': {'lastmod': PAST, 'sitemap': 'https://s/sitemap.xml'}}
+    data = {'files': [{'url': 'https://s/sitemap.xml', 'parent': None, 'status': 200,
+                       'entries': 1, 'bytes': 100, 'is_index': False,
+                       'error': '', 'error_kind': ''}],
+            'entries': entries, 'errors': [], 'duplicates': {}}
+
+    issues = sitemap_audit.audit(data, [
+        page('https://s/contact-us/'),
+        page('https://s/contact-us/?service=customization',
+             canonical_url='https://s/contact-us/'),
+    ], 'https://s/')
+    result('variant: a canonicalised query variant is not a coverage gap',
+           not issues, str([(i['check'], i['url']) for i in issues]))
+
+    # ------------------------------------------------- what must still fire
+    orphan = sitemap_audit.audit(data, [page('https://s/contact-us/'),
+                                        page('https://s/about/')], 'https://s/')
+    result('variant: an indexable page absent from the sitemap is still a gap',
+           [i['url'] for i in by_check(orphan).get('sitemap_missing_crawled_url', [])]
+           == ['https://s/about/'], str([(i['check'], i['url']) for i in orphan]))
+
+    listed = sitemap_audit.audit(data, [
+        page('https://s/contact-us/', canonical_url='https://s/contact-us/?service=x'),
+    ], 'https://s/')
+    result('variant: a listed URL canonicalising to a variant is still a mismatch',
+           [i['url'] for i in by_check(listed).get('sitemap_canonical_mismatch', [])]
+           == ['https://s/contact-us/'], str([(i['check'], i['url']) for i in listed]))
+
+
 def test_grouping_rule():
     """<= 5 offenders stay per-URL; above that they collapse into one issue."""
     def build(count):
@@ -475,6 +518,44 @@ def test_grouping_rule():
                [page(f'https://s/p{n}/', 404, canonical_url='') for n in range(8)],
                'https://s/', config={'group_threshold': 20})
                if i['check'] == 'sitemap_url_not_found']) == 8)
+
+
+def test_the_related_url_cap_is_honoured_and_configurable():
+    """A grouped finding names as many sitemap URLs as it is allowed to.
+
+    The cap was a hard-coded default in six modules and reachable from none of
+    them, so "120 sitemap URLs return 404" named 50 and the other 70 were lost:
+    the crawl's page records live only in memory while it runs, and the stored
+    rows keep scalars, so the list has to be complete at report time.
+
+    The default half of this is as important as the raised half - a default
+    that had drifted upward would enlarge every grouped finding and every row
+    written to the issues store on every existing install.
+    """
+    entries = {f'https://s/p{n}/': {'lastmod': PAST, 'sitemap': 'https://s/sitemap.xml'}
+               for n in range(120)}
+    pages = [page(url, 404, canonical_url='') for url in entries]
+    data = {'files': [], 'entries': entries, 'errors': [], 'duplicates': {}}
+
+    def not_found(config):
+        return [i for i in sitemap_audit.audit(data, pages, 'https://s/', config=config)
+                if i['check'] == 'sitemap_url_not_found']
+
+    capped = not_found(None)
+    raised = not_found({'max_related_urls': 500})
+
+    checks = {
+        'the default names 50 of the 120': (
+            len(capped) == 1 and len(capped[0]['evidence']['related_urls']) == 50),
+        'a raised cap names all 120': (
+            len(raised) == 1 and len(raised[0]['evidence']['related_urls']) == 120),
+        'the count is 120 either way': (
+            capped and raised
+            and capped[0]['evidence']['found'] == raised[0]['evidence']['found'] == '120'),
+    }
+    failures = [why for why, passed in checks.items() if not passed]
+    result('grouping: the related-url cap is honoured and configurable',
+           not failures, '; '.join(failures))
 
 
 def test_lastmod_not_bumped_needs_the_previous_crawl():
@@ -721,7 +802,9 @@ TESTS = (
     test_lastmod_parsing,
     test_hygiene_checks,
     test_crawled_pages_missing_from_the_sitemap,
+    test_a_canonicalised_variant_is_not_a_coverage_gap,
     test_grouping_rule,
+    test_the_related_url_cap_is_honoured_and_configurable,
     test_lastmod_not_bumped_needs_the_previous_crawl,
     test_coverage_lists,
     test_file_summaries,

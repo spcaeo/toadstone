@@ -45,7 +45,7 @@ def _link_rank(link_data):
 class LinkManager:
     """Manages link discovery, tracking, and extraction"""
 
-    def __init__(self, base_domain, event_log=None, strip_params=None):
+    def __init__(self, base_domain, event_log=None, strip_params=None, retain=True):
         self.base_domain = base_domain
         # Tracking-parameter patterns removed when normalising a URL for the
         # crawl frontier. None/[] keeps every parameter (feature disabled).
@@ -54,15 +54,53 @@ class LinkManager:
         # is held so a status backfill can never be announced before the link
         # it refers to.
         self.event_log = event_log
+        # retain=False (a headless crawl) keeps no links or source pages:
+        # they go to the database only, and linked_from and late target
+        # statuses are completed there when the crawl finishes. Holding
+        # every link is what grew large crawls past 10 GB.
+        self.retain = retain
         self.visited_urls = set()
         self.discovered_urls = deque()
         self.all_discovered_urls = set()
         self.all_links = []
         self.links_set = set()
-        self.source_pages = {}  # Maps target_url -> list of source_urls
+        # target_url -> {source_url: None}, an ordered set
+        self.source_pages = {}
+
+        # Incremental indexes for target status backfill, so each
+        # result and each link is processed once (see _sync_statuses)
+        self._status = {}
+        self._status_src = None
+        self._status_len = 0
+        self._by_target = {}
+        self._indexed_links = None
+        self._indexed_len = 0
 
         self.urls_lock = threading.Lock()
         self.links_lock = threading.Lock()
+
+    def _status_key(self, target_url):
+        """The crawled-URL form of a link target, for status lookups.
+
+        Link records keep the target as authored, tracking parameters and
+        all; the crawl stored the stripped URL, so statuses are matched on
+        that.
+        """
+        if not self.strip_params:
+            return target_url
+        try:
+            return normalize_url(target_url, self.strip_params)
+        except ValueError:
+            return target_url
+
+    def _add_source(self, target_url, source_url):
+        """Record a source page for target_url. Caller holds urls_lock."""
+        if not self.retain:
+            return
+        sources = self.source_pages.get(target_url)
+        if sources is None:
+            sources = self.source_pages[target_url] = {}
+        sources[source_url] = None
 
     def extract_links(self, soup, current_url, depth, should_crawl_callback, include_images=False, base_url=None):
         """Extract links from HTML and add to discovery queue.
@@ -79,19 +117,18 @@ class LinkManager:
             if not href or href.startswith('#') or href.startswith('mailto:') or href.startswith('tel:'):
                 continue
 
-            # Convert relative URLs to absolute
-            absolute_url = urljoin(resolve_base, href)
-
-            # Clean URL (remove fragment + tracking parameters)
-            clean_url = normalize_url(absolute_url, self.strip_params)
+            # Convert relative URLs to absolute and drop the fragment and
+            # tracking parameters. One malformed href (e.g. "http://[bad/")
+            # is skipped; it must not take the rest of the page's links
+            # down with it.
+            try:
+                clean_url = normalize_url(urljoin(resolve_base, href), self.strip_params)
+            except ValueError:
+                continue
 
             # Thread-safe checking and adding
             with self.urls_lock:
-                # Track source page for this URL
-                if clean_url not in self.source_pages:
-                    self.source_pages[clean_url] = []
-                if current_url not in self.source_pages[clean_url]:
-                    self.source_pages[clean_url].append(current_url)
+                self._add_source(clean_url, current_url)
 
                 if (clean_url not in self.visited_urls and
                     clean_url not in self.all_discovered_urls and
@@ -122,10 +159,7 @@ class LinkManager:
                 clean_url = normalize_url(absolute_url, self.strip_params)
 
                 with self.urls_lock:
-                    if clean_url not in self.source_pages:
-                        self.source_pages[clean_url] = []
-                    if current_url not in self.source_pages[clean_url]:
-                        self.source_pages[clean_url].append(current_url)
+                    self._add_source(clean_url, current_url)
 
                     if (clean_url not in self.visited_urls and
                         clean_url not in self.all_discovered_urls and
@@ -159,6 +193,12 @@ class LinkManager:
             # Get anchor text
             anchor_text = link.get_text().strip()[:100]
 
+            # Image-only anchors carry their alt text as the inlink label
+            anchor_alt = ''
+            img = link.find('img')
+            if img and img.get('alt'):
+                anchor_alt = img.get('alt').strip()[:100]
+
             # Handle special link types
             if href.startswith('mailto:') or href.startswith('tel:'):
                 continue
@@ -179,13 +219,6 @@ class LinkManager:
                 target_domain_clean = parsed_target.netloc.replace('www.', '', 1)
                 base_domain_clean = self.base_domain.replace('www.', '', 1)
                 is_internal = target_domain_clean == base_domain_clean
-
-                # Find the status of the target URL if we've crawled it
-                target_status = None
-                for result in crawl_results:
-                    if result['url'] == crawl_url:
-                        target_status = result['status_code']
-                        break
 
                 # Determine placement (navigation, footer, body)
                 placement = self._detect_link_placement(link)
@@ -214,9 +247,10 @@ class LinkManager:
                     'href': href,
                     'target_url': display_url,
                     'anchor_text': anchor_text or '(no text)',
+                    'anchor_alt': anchor_alt,
                     'is_internal': is_internal,
                     'target_domain': parsed_target.netloc,
-                    'target_status': target_status,
+                    'target_status': None,  # filled in by _commit_links
                     'placement': placement,
                     'rel': rel,
                     'nofollow': 'nofollow' in rel.split(),
@@ -229,10 +263,7 @@ class LinkManager:
                 # Track source page for this URL (for "Linked From" feature).
                 # Keyed by the crawled URL so the results table finds it.
                 with self.urls_lock:
-                    if crawl_url not in self.source_pages:
-                        self.source_pages[crawl_url] = []
-                    if source_url not in self.source_pages[crawl_url]:
-                        self.source_pages[crawl_url].append(source_url)
+                    self._add_source(crawl_url, source_url)
 
                 candidates.append(link_data)
 
@@ -268,19 +299,13 @@ class LinkManager:
                 base_domain_clean = self.base_domain.replace('www.', '', 1)
                 is_internal = target_domain_clean == base_domain_clean
 
-                target_status = None
-                for result in crawl_results:
-                    if result['url'] == clean_url:
-                        target_status = result['status_code']
-                        break
-
                 link_data = {
                     'source_url': source_url,
                     'target_url': clean_url,
                     'anchor_text': alt_text,
                     'is_internal': is_internal,
                     'target_domain': parsed_target.netloc,
-                    'target_status': target_status,
+                    'target_status': None,
                     'placement': 'image',
                     # Images carry the same keys so every record has one shape,
                     # but the anchor-only context flags stay at their defaults.
@@ -297,9 +322,9 @@ class LinkManager:
             except Exception:
                 continue
 
-        return self._commit_links(candidates)
+        return self._commit_links(candidates, crawl_results)
 
-    def _commit_links(self, candidates):
+    def _commit_links(self, candidates, crawl_results):
         """Append new links and journal them in one locked step.
 
         Emitting inside links_lock is what keeps update_link_statuses from
@@ -318,16 +343,41 @@ class LinkManager:
         candidates = list(best.values())
 
         new_links = []
+
+        if not self.retain:
+            # Each page is fetched once, so a source|target pair can only
+            # repeat within the page's own links
+            seen = set()
+            with self.links_lock:
+                self._index_statuses(crawl_results)
+                for link_data in candidates:
+                    link_key = (link_data['source_url'], link_data['target_url'])
+                    if link_key not in seen:
+                        seen.add(link_key)
+                        link_data['target_status'] = self._status.get(
+                            self._status_key(link_data['target_url']))
+                        new_links.append(link_data)
+            return new_links
+
         with self.links_lock:
+            # Backfills for links already sent, and fresh statuses
+            # for the new ones before they are sent
+            changed = self._sync_statuses(crawl_results)
             for link_data in candidates:
                 link_key = f"{link_data['source_url']}|{link_data['target_url']}"
                 if link_key not in self.links_set:
                     self.links_set.add(link_key)
+                    target = self._status_key(link_data['target_url'])
+                    if target in self._status:
+                        link_data['target_status'] = self._status[target]
                     self.all_links.append(link_data)
                     new_links.append(link_data)
 
-            if new_links and self.event_log:
-                self.event_log.emit_many('link', new_links)
+            if self.event_log:
+                if changed:
+                    self.event_log.emit_many('link_update', changed)
+                if new_links:
+                    self.event_log.emit_many('link', new_links)
 
         return new_links
 
@@ -387,6 +437,62 @@ class LinkManager:
             steps += 1
 
         return in_nav, (in_main and not in_nav), in_heading
+
+    def _sync_statuses(self, crawl_results):
+        """Apply results and links added since the last call.
+
+        Caller holds links_lock. Returns the links whose
+        target_status changed. Falls back to a full pass when
+        either list was replaced or cleared.
+        """
+        full = False
+        links = self.all_links
+        if links is not self._indexed_links or len(links) < self._indexed_len:
+            self._by_target = {}
+            self._indexed_links = links
+            self._indexed_len = 0
+            full = True
+        new_results, replaced = self._index_statuses(crawl_results)
+        full = full or replaced
+
+        new_links = links[self._indexed_len:]
+        self._indexed_len += len(new_links)
+        for link in new_links:
+            self._by_target.setdefault(self._status_key(link['target_url']), []).append(link)
+
+        if full:
+            candidates = links
+        else:
+            candidates = list(new_links)
+            for result in new_results:
+                candidates.extend(self._by_target.get(result['url'], ()))
+
+        changed = []
+        for link in candidates:
+            target = self._status_key(link['target_url'])
+            if target in self._status and link['target_status'] != self._status[target]:
+                link['target_status'] = self._status[target]
+                changed.append(link)
+        return changed
+
+    def _index_statuses(self, crawl_results):
+        """Add results since the last call to the URL -> status index.
+
+        Caller holds links_lock. Returns (new results, whether the
+        index was rebuilt because the list was replaced or cleared).
+        """
+        replaced = False
+        if crawl_results is not self._status_src or len(crawl_results) < self._status_len:
+            self._status = {}
+            self._status_src = crawl_results
+            self._status_len = 0
+            replaced = True
+
+        new_results = crawl_results[self._status_len:]
+        self._status_len += len(new_results)
+        for result in new_results:
+            self._status[result['url']] = result['status_code']
+        return new_results, replaced
 
     def _detect_link_placement(self, link_element):
         """Detect where on the page a link is placed"""
@@ -472,21 +578,8 @@ class LinkManager:
         Returns the links whose status actually changed, so callers can
         emit update events for just those.
         """
-        # Build a fast lookup dict
-        status_lookup = {result['url']: result['status_code'] for result in crawl_results}
-
-        changed = []
         with self.links_lock:
-            for link in self.all_links:
-                target_url = link['target_url']
-                status = status_lookup.get(target_url)
-                if status is None and self.strip_params:
-                    # Link records keep their tracking parameters; the crawl
-                    # stored the stripped URL, so fall back to that key.
-                    status = status_lookup.get(normalize_url(target_url, self.strip_params))
-                if status is not None and link['target_status'] != status:
-                    link['target_status'] = status
-                    changed.append(link)
+            changed = self._sync_statuses(crawl_results)
 
             # Inside the lock: a link is only ever updated after its own
             # 'link' event has been journalled

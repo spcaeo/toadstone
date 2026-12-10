@@ -12,19 +12,70 @@ back into the application it is mounted on.
 """
 
 import os
+import secrets
 
 from flask import (Blueprint, jsonify, redirect, render_template, request,
                    session, url_for)
 
-from src.auth_db import (authenticate_user, create_user, create_verification_token,
-                         get_guest_crawls_last_24h, get_user_by_email, verify_token)
+from src.auth_db import (authenticate_user, claim_first_admin, create_user,
+                         create_verification_token, get_guest_crawls_last_24h,
+                         get_or_create_zoho_user, get_user_by_email, get_user_settings,
+                         save_user_settings, verify_token)
+from src.email_service import is_email_configured
+from src.zoho_oauth import ZohoOAuthError
+
+# Per-user table view preferences (hidden columns in Overview/Internal/External)
+UI_TABLES = ('overview', 'internal', 'external')
+
+
+def sanitize_table_preferences(preferences):
+    """Keep only known table names and string column keys."""
+    clean = {}
+    if not isinstance(preferences, dict):
+        return clean
+    for table in UI_TABLES:
+        entry = preferences.get(table)
+        if not isinstance(entry, dict):
+            continue
+        hidden = entry.get('hidden')
+        if not isinstance(hidden, list):
+            continue
+        clean[table] = {
+            'hidden': [str(key) for key in hidden if isinstance(key, str)]
+        }
+    return clean
+
+
+def print_startup_notices(local_mode, skip_auth, zoho):
+    """Startup banners for the two sign-in setups an operator must know about."""
+    if not local_mode and not skip_auth and not is_email_configured():
+        from src.auth_db import has_admin
+        print("=" * 60)
+        print("EMAIL NOT CONFIGURED (no SMTP_USER / SMTP_PASSWORD)")
+        print("Accounts can't be verified by email.")
+        if has_admin():
+            print("New accounts need approval: python manage.py approve <username>")
+        else:
+            print("No admin account yet: the first account to register (or an")
+            print("existing unverified account logging in) becomes the admin.")
+        print("=" * 60)
+
+    if zoho and zoho.enabled:
+        print("=" * 60)
+        print("ZOHO OAUTH LOGIN ENABLED")
+        print(f"Accounts server: {zoho.accounts_url}")
+        if zoho.allowed_domains:
+            print(f"Allowed email domains: {', '.join(zoho.allowed_domains)}")
+        print(f"New Zoho users: {'created with tier ' + repr(zoho.default_tier) if zoho.allow_signup else 'not allowed'}")
+        print("=" * 60)
 
 
 def create_blueprint(flags, helpers):
     """Build the blueprint.
 
-    `flags` carries LOCAL_MODE, SKIP_AUTH, DISABLE_REGISTER and
-    DISABLE_GUEST. `helpers` carries the functions main.py owns:
+    `flags` carries LOCAL_MODE, SKIP_AUTH, DISABLE_REGISTER,
+    DISABLE_GUEST and ZOHO (src.zoho_oauth.ZohoOAuthConfig, or None).
+    `helpers` carries the functions main.py owns:
     login_required, get_client_ip, auto_login_local_mode, skip_auth_login,
     send_verification_email and send_welcome_email.
     """
@@ -34,6 +85,8 @@ def create_blueprint(flags, helpers):
     SKIP_AUTH = flags['SKIP_AUTH']
     DISABLE_REGISTER = flags['DISABLE_REGISTER']
     DISABLE_GUEST = flags['DISABLE_GUEST']
+    ZOHO = flags.get('ZOHO')
+    zoho_enabled = bool(ZOHO and ZOHO.enabled)
     login_required = helpers['login_required']
     get_client_ip = helpers['get_client_ip']
     auto_login_local_mode = helpers['auto_login_local_mode']
@@ -50,7 +103,60 @@ def create_blueprint(flags, helpers):
         # Redirect to app if already logged in
         if 'user_id' in session:
             return redirect(url_for('index'))
-        return render_template('login.html', registration_disabled=DISABLE_REGISTER, guest_disabled=DISABLE_GUEST, skip_auth=SKIP_AUTH)
+        return render_template('login.html', registration_disabled=DISABLE_REGISTER, guest_disabled=DISABLE_GUEST, skip_auth=SKIP_AUTH,
+                               zoho_enabled=zoho_enabled, login_error=session.pop('login_error', None))
+
+    def _zoho_redirect_uri():
+        return ZOHO.redirect_uri or url_for('auth_routes.zoho_callback', _external=True)
+
+    @api.route('/auth/zoho/login')
+    def zoho_login():
+        if not zoho_enabled:
+            return redirect(url_for('auth_routes.login_page'))
+        state = secrets.token_urlsafe(32)
+        session['zoho_oauth_state'] = state
+        return redirect(ZOHO.authorize_url(_zoho_redirect_uri(), state))
+
+    @api.route('/auth/zoho/callback')
+    def zoho_callback():
+        if not zoho_enabled:
+            return redirect(url_for('auth_routes.login_page'))
+
+        def fail(message):
+            session['login_error'] = message
+            return redirect(url_for('auth_routes.login_page'))
+
+        expected_state = session.pop('zoho_oauth_state', None)
+        if request.args.get('error'):
+            return fail('Zoho login was cancelled or denied.')
+        if not expected_state or not secrets.compare_digest(expected_state, request.args.get('state', '')):
+            return fail('Zoho login expired or was invalid. Please try again.')
+        code = request.args.get('code')
+        if not code:
+            return fail('Zoho did not return an authorization code.')
+
+        try:
+            accounts_server = ZOHO.accounts_server_for(request.args.get('accounts-server'))
+            identity = ZOHO.fetch_identity(code, _zoho_redirect_uri(), accounts_server)
+        except ZohoOAuthError as e:
+            print(f"Zoho OAuth error: {e}")
+            return fail(str(e))
+
+        if not ZOHO.domain_allowed(identity['email']):
+            return fail('Your Zoho account\'s email domain is not allowed to log in here.')
+
+        success, message, user_data = get_or_create_zoho_user(
+            identity['zoho_id'], identity['email'], identity['name'],
+            default_tier=ZOHO.default_tier, allow_create=ZOHO.allow_signup)
+        if not success:
+            return fail(message)
+
+        session.clear()
+        session['user_id'] = user_data['id']
+        session['username'] = user_data['username']
+        session['tier'] = user_data['tier']
+        session.permanent = True
+        return redirect(url_for('index'))
 
     @api.route('/register')
     def register_page():
@@ -113,23 +219,28 @@ def create_blueprint(flags, helpers):
         if success and LOCAL_MODE:
             try:
                 from src.auth_db import verify_user, set_user_tier
-                # Get the user that was just created
-                import sqlite3
-                conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'users.db'))
-                conn.row_factory = sqlite3.Row
-                cursor = conn.cursor()
-                cursor.execute('SELECT id FROM users WHERE username = ?', (username,))
-                user = cursor.fetchone()
-                conn.close()
-
-                if user:
-                    verify_user(user['id'])
-                    set_user_tier(user['id'], 'admin')
+                # create_user returns the new id. This used to look it up
+                # in "data/users.db" beside this file (src/api/data/), a
+                # database that does not exist since the move out of
+                # main.py, so local accounts were never auto-verified.
+                if user_id:
+                    verify_user(user_id)
+                    set_user_tier(user_id, 'admin')
                     message = 'Account created and verified! You have admin access in local mode.'
             except Exception as e:
                 print(f"Error during local mode auto-verification: {e}")
                 # Don't fail the registration, just log the error
                 # The account is still created successfully
+        elif success and not is_email_configured():
+            # No SMTP: nobody can verify by email. The first account on the
+            # instance is its owner and becomes admin; anyone after that needs the
+            # admin to approve them (python manage.py approve <username>).
+            if claim_first_admin(user_id):
+                print(f"Email is not configured: '{username}' is the first account and is now the admin of this instance")
+                message = 'Account created! As the first account on this server, you are its admin. You can log in now.'
+            else:
+                message = ("Account created, but this server can't send verification emails, "
+                           "so whoever runs it needs to approve your account before you can log in.")
         elif success:
             # Not in local mode - send verification email
             is_resend = (message == 'resend')
@@ -173,7 +284,8 @@ def create_blueprint(flags, helpers):
             success, message = skip_auth_login(username)
             return jsonify({'success': success, 'message': message})
 
-        success, message, user_data = authenticate_user(username, password)
+        success, message, user_data = authenticate_user(username, password,
+                                                        email_configured=is_email_configured())
 
         if success:
             session['user_id'] = user_data['id']
@@ -233,6 +345,43 @@ def create_blueprint(flags, helpers):
                 'crawls_today': crawls_today,
                 'crawls_remaining': max(0, 3 - crawls_today) if tier == 'guest' else -1
             }
+        })
+
+    @api.route('/api/ui/preferences')
+    @login_required
+    def get_ui_preferences():
+        """Return the current user's table column preferences."""
+        user_id = session.get('user_id')
+        if user_id:
+            saved = get_user_settings(user_id) or {}
+            preferences = saved.get('uiPreferences', {})
+        else:
+            preferences = session.get('uiPreferences', {})
+        return jsonify({
+            'success': True,
+            'preferences': sanitize_table_preferences(preferences)
+        })
+
+    @api.route('/api/ui/preferences', methods=['POST'])
+    @login_required
+    def save_ui_preferences():
+        """Persist the current user's table column preferences."""
+        data = request.get_json(silent=True) or {}
+        preferences = sanitize_table_preferences(data.get('preferences', data))
+
+        user_id = session.get('user_id')
+        if user_id:
+            saved = get_user_settings(user_id) or {}
+            saved['uiPreferences'] = preferences
+            success, message = save_user_settings(user_id, saved)
+            if not success:
+                return jsonify({'success': False, 'error': message}), 500
+        else:
+            session['uiPreferences'] = preferences
+
+        return jsonify({
+            'success': True,
+            'preferences': preferences
         })
 
     return api

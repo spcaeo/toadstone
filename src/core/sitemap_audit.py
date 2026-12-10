@@ -46,6 +46,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse
 
+from src.core import crawl_origin
 from src.utils.issue_factory import make_issue
 from src.utils.url_params import DEFAULT_TRACKING_PARAMS, strip_tracking_params
 
@@ -56,6 +57,7 @@ DEFAULTS = {
     # sitemaps.org limits, and the recursion guard
     'max_files': 50,
     'max_urls_per_file': 50000,
+    'skip_checks': (),
     'max_bytes_per_file': 50 * 1024 * 1024,
     # share of entries that may carry no <lastmod> before it is a finding
     'missing_lastmod_ratio': 0.20,
@@ -206,7 +208,8 @@ def discover_sitemaps(session, base_url, timeout=None, config=None):
         line = line.strip()
         if not line.lower().startswith('sitemap:'):
             continue
-        value = line.split(':', 1)[1].strip()
+        # An inline comment (# ...) is not part of the URL
+        value = line.split(':', 1)[1].split('#', 1)[0].strip()
         if not value:
             continue
         url = urljoin(root + '/', value)
@@ -389,7 +392,15 @@ def _is_html(page):
 
 
 def _is_noindex(page):
-    return 'noindex' in (page.get('robots') or '').lower()
+    """True when the page has told search engines not to index it.
+
+    `none` is `noindex, nofollow`, and a substring test for "noindex" misses
+    it; it is matched as a whole directive so a stray "nonetheless" does not
+    count. Kept local and identical to the copies in technical_checks and
+    duplication - see the note there.
+    """
+    robots = (page.get('robots') or '').lower()
+    return 'noindex' in robots or 'none' in {d.strip() for d in robots.split(',')}
 
 
 def _redirect_target(page):
@@ -458,7 +469,7 @@ def _emit(issues, base_url, check, severity, name, items, group_details,
     `items` are dicts with 'url', 'details' and optionally 'offending' and
     'evidence'. `group_details` is a format string taking {count}.
     """
-    if not items:
+    if not items or check in (cfg.get('skip_checks') or ()):
         return
     items = sorted(items, key=lambda item: item['url'])
 
@@ -511,6 +522,13 @@ def audit(sitemap_data, pages, base_url, robots_checker=None, config=None,
 
     issues = []
     pages_by_key = _index_pages(pages)
+
+    # A staging build's sitemap lists production URLs, so none of them can
+    # have been crawled and "not reached by this crawl" says nothing about the
+    # site. technical_checks owns the notice that explains it.
+    if crawl_origin.declared_origin(pages, base_url):
+        cfg['skip_checks'] = frozenset(set(cfg.get('skip_checks') or ())
+                                       | crawl_origin.HOST_DEPENDENT_CHECKS)
 
     _audit_files(issues, files, errors, base_url, entries, cfg)
     _audit_hygiene(issues, entries, duplicates, base_url, cfg)
@@ -886,7 +904,13 @@ def _audit_coverage_gaps(issues, entries, pages, base_url, cfg):
             continue
         if _is_noindex(page) or _redirect_target(page):
             continue
-        if _canonical_problem(url, page)[0] == 'elsewhere':
+        # Any canonical naming another address disqualifies this one: both
+        # 'elsewhere' and 'variant' (the same path under a different query)
+        # mean the page has declared itself a duplicate, so it is not the URL
+        # the sitemap should list. The canonical is crawled as its own row and
+        # judged there, so a canonical genuinely absent from the sitemap is
+        # still reported - against the URL that should have been listed.
+        if _canonical_problem(url, page)[0] in ('variant', 'elsewhere'):
             continue
         missing.append({
             'url': url, 'offending': '',

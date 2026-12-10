@@ -10,6 +10,12 @@ filters narrow what they asked for, the evidence survives the round trip, the
 formats are actually parseable, an accepted issue stops being reported, and the
 page-detail endpoint answers for one URL with its headings tree, its links both
 ways, its issues and a diff against the previous crawl.
+
+The last group is about settings rather than reporting, and sits here because
+what it pins down is the same promise: a value the user set has to change what
+comes back out. A settings store that echoes whatever it is handed will confirm
+a key the running code has never heard of, so those tests assert the effect on
+a finding, not the round trip.
 """
 
 import csv
@@ -538,6 +544,162 @@ def test_page_detail_not_found():
            f"status={status} error={body.get('error')}")
 
 
+# ---------------------------------------------------------------------------
+# settings: how many URLs a site-wide finding is allowed to name
+#
+# A fault on 300 pages is reported as one finding carrying the count and a
+# sample in evidence.related_urls. The pages it leaves out are gone: the
+# crawl's page records (images, links, headings) live only in memory while it
+# runs, and the rows written to the database keep scalars. On a real 464-page
+# crawl that made eleven checks unactionable - "304 pages", 50 named.
+#
+# Written after tests/scoped_redirect_tests.py, which is this project's
+# precedent for proving a setting is wired rather than merely accepted.
+# ---------------------------------------------------------------------------
+
+GOOD_HEADERS = {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': "default-src 'self'; frame-ancestors 'self'",
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'strict-origin-when-cross-origin',
+    'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+    'server': 'nginx',
+}
+
+
+def pages_missing_hsts(count):
+    """`count` pages served correctly except for one missing header."""
+    return [{'url': f'https://site.test/p{n}', 'status_code': 200,
+             'content_type': 'text/html; charset=utf-8',
+             'canonical_url': f'https://site.test/p{n}', 'is_internal': True,
+             'response_headers': dict(GOOD_HEADERS), 'insecure_resources': [],
+             'insecure_form_actions': [], 'pagination': {}}
+            for n in range(count)]
+
+
+def settings_manager(tier='user', **saved):
+    """A SettingsManager with no user_id, so nothing touches the users database."""
+    from src.settings_manager import SettingsManager
+    manager = SettingsManager(tier=tier)
+    if saved:
+        manager.save_settings(saved)
+    return manager
+
+
+def test_the_related_url_cap_reaches_the_crawler():
+    """`max_related_urls` is a crawler config key; it needs a settings key.
+
+    Without the mapping there is no way to raise it from the UI or the API,
+    which makes the 50 a number only the author can change.
+    """
+    manager = settings_manager()
+    default = manager.get_crawler_config().get('max_related_urls')
+    saved, message = manager.save_settings({'maxRelatedUrls': 400})
+    raised = manager.get_crawler_config().get('max_related_urls')
+
+    result('settings: the related-url cap default is still 50', default == 50,
+           f'default={default}')
+    result('settings: raising it saves', bool(saved), str(message))
+    result('settings: and reaches the crawler config', raised == 400,
+           f'crawler config says {raised}')
+
+
+def crawler_for(**saved):
+    """A crawler configured from settings, ready to run one analysis pass."""
+    from src.core.issue_detector import IssueDetector
+    from src.crawler import WebCrawler
+
+    crawler = WebCrawler()
+    crawler.update_config(settings_manager(**saved).get_crawler_config())
+    crawler.issue_detector = IssueDetector()
+    crawler.base_url = 'https://site.test/'
+    return crawler
+
+
+def related_url_counts(crawler, slug):
+    """How many URLs each finding of `slug` named."""
+    return [len(issue['evidence']['related_urls'])
+            for issue in crawler.issue_detector.detected_issues
+            if (issue.get('check_slug') or issue.get('check')) == slug]
+
+
+def test_the_related_url_cap_changes_what_a_header_check_reports():
+    """The one that matters: the value has to reach a finding.
+
+    A settings store that echoes unknown keys will happily confirm a setting
+    nothing reads, and the per-module suites prove only that a module honours
+    a config it is handed. This goes through the crawler's own call site, which
+    is where the value was missing: header_checks already read the key from its
+    cfg, and nothing ever put it there.
+    """
+    def counts(**saved):
+        crawler = crawler_for(**saved)
+        crawler.crawl_results = pages_missing_hsts(120)
+        crawler._run_header_checks()
+        return related_url_counts(crawler, 'missing_hsts')
+
+    default, raised = counts(), counts(maxRelatedUrls=500)
+    result('settings: the default caps a header finding at 50 of 120 pages',
+           default == [50], f'lengths={default}')
+    result('settings: raising the setting makes the same finding name all 120',
+           raised == [120], f'lengths={raised}')
+
+
+def test_the_related_url_cap_changes_what_the_link_graph_reports():
+    """The same, for the module whose config was not plumbed from anywhere.
+
+    `_analyse_link_graph` passed `self.config.get('link_graph')`, and no config
+    in this project ever defines a `link_graph` key - so link_graph.analyse was
+    always called with None and could only ever use its own DEFAULTS. This is
+    the first value that reaches it.
+    """
+    def counts(**saved):
+        crawler = crawler_for(**saved)
+        crawler.crawl_results = (
+            [{'url': 'https://site.test/', 'status_code': 200, 'title': 'Home',
+              'h1': 'Home', 'depth': 0, 'content_type': 'text/html', 'is_internal': True}]
+            + [{'url': f'https://site.test/o{n}', 'status_code': 200,
+                'title': f'Page {n}', 'h1': f'Page {n}', 'depth': 1,
+                'content_type': 'text/html', 'is_internal': True} for n in range(120)])
+        crawler._analyse_link_graph()
+        return related_url_counts(crawler, 'sitemap_only_page')
+
+    default, raised = counts(), counts(maxRelatedUrls=500)
+    result('settings: the default caps a link-graph finding at 50 of 120 pages',
+           default == [50], f'lengths={default}')
+    result('settings: raising the setting makes the same finding name all 120',
+           raised == [120], f'lengths={raised}')
+
+
+def test_the_related_url_cap_is_validated():
+    """The ceiling exists so one finding's evidence cannot grow without bound.
+
+    10000 is above the page count of any crawl this is pointed at, so in
+    practice it means "all of them"; a value above it is refused the way
+    maxDepth refuses 11, and refusing it must leave the old value alone.
+    """
+    manager = settings_manager()
+    at_ceiling, _ = manager.save_settings({'maxRelatedUrls': 10000})
+    over, _ = manager.save_settings({'maxRelatedUrls': 10001})
+    after_refusal = manager.get_crawler_config().get('max_related_urls')
+    under, _ = manager.save_settings({'maxRelatedUrls': 0})
+
+    result('settings: the ceiling value is accepted', bool(at_ceiling), str(at_ceiling))
+    result('settings: a value above the ceiling is refused', not over, str(over))
+    result('settings: a refused save leaves the previous value', after_refusal == 10000,
+           f'crawler config says {after_refusal}')
+    result('settings: zero is refused too', not under, str(under))
+
+
+def test_a_guest_cannot_change_the_related_url_cap():
+    """The tier gate applies to this key like every other crawler setting."""
+    guest = settings_manager(tier='guest')
+    guest.save_settings({'maxRelatedUrls': 5000})
+    reached = guest.get_crawler_config().get('max_related_urls')
+    result('settings: a guest cannot raise the related-url cap', reached == 50,
+           f'crawler config says {reached}')
+
+
 TESTS = (
     test_issues_endpoint,
     test_issue_formats,
@@ -553,6 +715,11 @@ TESTS = (
     test_page_detail_diff_for_a_brand_new_page,
     test_page_detail_without_a_baseline,
     test_page_detail_not_found,
+    test_the_related_url_cap_reaches_the_crawler,
+    test_the_related_url_cap_changes_what_a_header_check_reports,
+    test_the_related_url_cap_changes_what_the_link_graph_reports,
+    test_the_related_url_cap_is_validated,
+    test_a_guest_cannot_change_the_related_url_cap,
 )
 
 

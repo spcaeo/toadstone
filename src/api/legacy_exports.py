@@ -13,6 +13,7 @@ import base64
 import csv
 import io
 import json
+import re
 import time
 import xml.etree.ElementTree as ET
 from io import BytesIO, StringIO
@@ -20,6 +21,105 @@ import zipfile
 from datetime import datetime
 
 from flask import Blueprint, Response, jsonify, request, session, stream_with_context
+
+
+NGRAM_EXPORT_FIELDS = [
+    'gram', 'body', 'density', 'body_unlinked', 'headings',
+    'title', 'inlinks_anchor', 'inlinks_alt', 'total', 'url_count'
+]
+
+
+def filter_crawl_urls(urls, filter_type):
+    """Apply the left-side URL filters to n-gram analysis."""
+    if not filter_type:
+        return urls
+    result = []
+    for u in urls:
+        status = u.get('status_code')
+        content_type = (u.get('content_type') or '').lower()
+        if filter_type == 'internal':
+            keep = u.get('is_internal')
+        elif filter_type == 'external':
+            keep = not u.get('is_internal')
+        elif filter_type == '2xx':
+            keep = status is not None and 200 <= status < 300
+        elif filter_type == '3xx':
+            keep = status is not None and 300 <= status < 400
+        elif filter_type == '4xx':
+            keep = status is not None and 400 <= status < 500
+        elif filter_type == '5xx':
+            keep = status is not None and status >= 500
+        elif filter_type == 'no_response':
+            keep = status in (0, None) and u.get('error_type') != 'file_too_large'
+        elif filter_type == 'html':
+            keep = 'html' in content_type
+        elif filter_type == 'css':
+            keep = 'css' in content_type
+        elif filter_type == 'js':
+            keep = 'javascript' in content_type
+        elif filter_type == 'images':
+            keep = 'image' in content_type
+        elif filter_type == 'indexable':
+            keep = u.get('indexability') == 'Indexable'
+        elif filter_type == 'non_indexable':
+            keep = u.get('indexability') == 'Non-Indexable'
+        else:
+            keep = True
+        if keep:
+            result.append(u)
+    return result
+
+
+def ngram_rows(crawler, args):
+    """The n-gram table for the request's ?n, ?filter and ?url."""
+    from src.core.ngram_analyzer import NgramAnalyzer
+    n = args.get('n', 1, type=int)
+    filter_type = args.get('filter', '').strip()
+    url_filter = args.get('url', '').strip()
+    urls = filter_crawl_urls(crawler.crawl_results, filter_type)
+    selected = [u['url'] for u in urls if not url_filter or u.get('url') == url_filter]
+    links = crawler.link_manager.all_links if crawler.link_manager else []
+    return n, selected, NgramAnalyzer().aggregate(urls, links, selected, n)
+
+
+def flatten_custom_extraction(urls, fields, join=True):
+    """Expand the custom_extraction export field into one column per
+    extractor, named extract_<name>, in the order the rules ran.
+
+    Returns (rows, fields). Rows are shallow per-row dicts holding only
+    the exported fields. Multiple matches are joined with " | " unless
+    ``join`` is False (JSON keeps them as a list).
+    """
+    if 'custom_extraction' not in fields:
+        return urls, fields
+
+    names = []
+    for url_data in urls:
+        for name in (url_data.get('custom_extraction') or {}):
+            if name not in names:
+                names.append(name)
+
+    columns = {}
+    for name in names:
+        slug = re.sub(r'[^0-9A-Za-z]+', '_', name).strip('_').lower() or 'field'
+        key, n = f'extract_{slug}', 2
+        while key in columns.values() or key in fields:
+            key, n = f'extract_{slug}_{n}', n + 1
+        columns[name] = key
+
+    at = fields.index('custom_extraction')
+    plain = [f for f in fields if f != 'custom_extraction']
+    new_fields = fields[:at] + list(columns.values()) + fields[at + 1:]
+
+    def row(url_data):
+        out = {f: url_data.get(f, '') for f in plain}
+        extracted = url_data.get('custom_extraction') or {}
+        for name, key in columns.items():
+            values = extracted.get(name) or []
+            out[key] = ' | '.join(values) if join else values
+        return out
+
+    return [row(u) for u in urls], new_fields
 
 
 def generate_csv_export(urls, fields):
@@ -128,20 +228,19 @@ def generate_links_json_export(links):
     return json.dumps(links, indent=2)
 
 def issue_matches_exclusion(issue, exclusion_patterns):
-    """Check whether a single issue's URL matches any exclusion pattern"""
-    from fnmatch import fnmatch
-    from urllib.parse import urlparse
+    """Check whether a single issue's URL matches any exclusion pattern.
 
-    path = urlparse(issue.get('url', '')).path
+    The same matcher the issue detector uses (paths, globs, ?query params,
+    domains), so a pattern hides the same issues in an export as it keeps
+    out of the crawl.
+    """
+    from src.core.issue_detector import matches_exclusion_pattern
 
+    url = issue.get('url', '')
     for pattern in exclusion_patterns:
         if not pattern.strip() or pattern.strip().startswith('#'):
             continue
-
-        if '*' in pattern:
-            if fnmatch(path, pattern):
-                return True
-        elif path == pattern or path.startswith(pattern.rstrip('*')):
+        if matches_exclusion_pattern(url, pattern):
             return True
 
     return False
@@ -179,6 +278,16 @@ def generate_issues_json_export(issues):
             'issue': issue.get('issue', ''),
             'details': issue.get('details', '')
         })
+
+    # This return was left behind in main.py when the function moved here,
+    # so the function returned None and an issues JSON export was empty
+    return json.dumps({
+        'export_date': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'total_issues': len(issues),
+        'total_urls_with_issues': len(issues_by_url),
+        'issues_by_url': issues_by_url,
+        'all_issues': issues
+    }, indent=2)
 
 # Module level so other code can read them; they were constants before the
 # move and indenting them into the factory made them closure variables.
@@ -280,6 +389,49 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
                         headers={'Content-Disposition': f'attachment; filename=toadstone_issues_{timestamp}.csv'}
                     )
 
+            elif data_type == 'ngrams':
+                _, _, rows = ngram_rows(crawler, request.args)
+                exported_at = time.strftime('%Y-%m-%d %H:%M:%S')
+
+                if export_format == 'json':
+                    return Response(
+                        json.dumps({'export_date': exported_at, 'ngrams': rows}),
+                        mimetype='application/json',
+                        headers={'Content-Disposition': f'attachment; filename=toadstone_ngrams_{timestamp}.json'}
+                    )
+                elif export_format == 'xml':
+                    root = ET.Element('toadstone_ngrams')
+                    root.set('export_date', exported_at)
+                    root.set('total_ngrams', str(len(rows)))
+                    for row in rows:
+                        item = ET.SubElement(root, 'ngram')
+                        for field in NGRAM_EXPORT_FIELDS:
+                            value = ET.SubElement(item, field)
+                            value.text = str(row.get(field, ''))
+                    return Response(
+                        ET.tostring(root, encoding='utf-8'),
+                        mimetype='application/xml',
+                        headers={'Content-Disposition': f'attachment; filename=toadstone_ngrams_{timestamp}.xml'}
+                    )
+                elif export_format == 'xlsx':
+                    return Response(
+                        _build_xlsx('N-Grams', NGRAM_EXPORT_FIELDS,
+                                    ([row.get(f, '') for f in NGRAM_EXPORT_FIELDS] for row in rows)),
+                        mimetype=XLSX_MIMETYPE,
+                        headers={'Content-Disposition': f'attachment; filename=toadstone_ngrams_{timestamp}.xlsx'}
+                    )
+                else:
+                    output = StringIO()
+                    writer = csv.DictWriter(output, fieldnames=NGRAM_EXPORT_FIELDS)
+                    writer.writeheader()
+                    for row in rows:
+                        writer.writerow({f: row.get(f, '') for f in NGRAM_EXPORT_FIELDS})
+                    return Response(
+                        output.getvalue(),
+                        mimetype='text/csv',
+                        headers={'Content-Disposition': f'attachment; filename=toadstone_ngrams_{timestamp}.csv'}
+                    )
+
             else:
                 # URLs export
                 urls = crawler.crawl_results
@@ -290,6 +442,9 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
                 regular_fields = [f for f in export_fields if f not in ['issues_detected', 'links_detailed']]
                 if not regular_fields:
                     return jsonify({'success': False, 'error': 'No fields selected'}), 400
+
+                urls, regular_fields = flatten_custom_extraction(
+                    urls, regular_fields, join=export_format != 'json')
 
                 if export_format == 'json':
                     return Response(
@@ -676,6 +831,8 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
 
             # Generate regular export if there are regular fields
             if regular_fields:
+                urls, regular_fields = flatten_custom_extraction(
+                    urls, regular_fields, join=export_format != 'json')
                 if export_format == 'csv':
                     regular_content = generate_csv_export(urls, regular_fields)
                     regular_mimetype = 'text/csv'

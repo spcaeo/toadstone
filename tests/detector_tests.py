@@ -397,7 +397,7 @@ def test_every_classified_error_has_a_label():
     result('classifier returns a known set', len(returned) >= 5, str(sorted(returned)))
 
     labelled = {'dns_not_found', 'connection_refused', 'timeout',
-                'ssl_error', 'connection_error'}
+                'ssl_error', 'connection_error', 'redirect_loop'}
     unlabelled = returned - labelled
     result('every classified error has its own label, so no_response stays '
            'unreachable', not unlabelled, f'unlabelled: {sorted(unlabelled)}')

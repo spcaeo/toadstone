@@ -32,6 +32,7 @@ import json
 from flask import Blueprint, Response, jsonify, request, session
 
 from src import crawl_db
+from src.api.crawl_access import accessible_crawl, can_access_crawl
 
 PAGE_FIELDS_DEFAULT = ('url', 'status_code', 'title', 'meta_description', 'h1',
                        'canonical_url', 'word_count', 'main_text_hash', 'depth')
@@ -63,14 +64,8 @@ def create_blueprint(login_required):
     api = Blueprint('reporting', __name__)
 
     def owned_crawl(crawl_id):
-        """The crawl, or (None, error response) when it is not this user's."""
-        crawl = crawl_db.get_crawl_by_id(crawl_id)
-        if not crawl:
-            return None, (jsonify({'success': False, 'error': 'Crawl not found'}), 404)
-        user_id = session.get('user_id')
-        if user_id and crawl.get('user_id') not in (None, user_id):
-            return None, (jsonify({'success': False, 'error': 'Unauthorized'}), 403)
-        return crawl, None
+        """The crawl, or (None, a 404) when it is missing or not this session's."""
+        return accessible_crawl(crawl_id)
 
     @api.route('/api/crawls/<int:crawl_id>/issues')
     @login_required
@@ -572,10 +567,10 @@ def _baseline_for(crawl, requested):
         baseline = crawl_db.get_crawl_by_id(baseline_id)
         if not baseline:
             return None, f'Baseline crawl {baseline_id} does not exist; no diff was computed.'
-        user_id = session.get('user_id')
-        if user_id and baseline.get('user_id') not in (None, user_id):
-            return None, (f'Baseline crawl {baseline_id} belongs to another account; '
-                          'no diff was computed.')
+        if not can_access_crawl(baseline):
+            # Worded as missing: saying it belongs to someone else would
+            # confirm that it exists
+            return None, f'Baseline crawl {baseline_id} does not exist; no diff was computed.'
         return baseline_id, None
 
     previous = previous_crawl(crawl.get('base_domain'), crawl.get('id'), crawl.get('user_id'))

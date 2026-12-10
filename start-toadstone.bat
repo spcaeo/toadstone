@@ -7,11 +7,15 @@ if "%PORT%"=="" set PORT=5000
 set EXTERNAL_PORT=%PORT%
 
 echo Checking for Docker...
-docker --version 2>nul
+docker compose version >nul 2>&1
 if errorlevel 1 goto nodocker
+
+docker info >nul 2>&1
+if errorlevel 1 goto dockernotrunning
 
 echo Docker found! Starting Toadstone...
 docker compose up -d
+if errorlevel 1 goto dockerfailed
 timeout /t 3 /nobreak >nul
 
 echo.
@@ -29,37 +33,72 @@ docker compose logs -f
 docker compose down
 exit /b
 
+:dockernotrunning
+echo.
+echo ERROR: Docker is installed but not running.
+echo Start Docker Desktop, wait until it says it is running, then run this again.
+echo.
+pause
+exit /b 1
+
+:dockerfailed
+echo.
+echo ERROR: Docker could not start Toadstone. The messages above say why.
+echo.
+pause
+exit /b 1
+
 :nodocker
 echo Docker not found. Checking for Python...
-python --version 2>nul
-if errorlevel 1 goto trypy
-
-:foundpython
-echo Python found! Checking dependencies...
-pip show flask 2>nul
-if errorlevel 1 goto installdeps
-
-:rundirect
-echo Starting Toadstone...
-start /b cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:%PORT%"
-python main.py -l --port %PORT%
-exit /b
-
-:trypy
-py --version 2>nul
-if errorlevel 1 goto nopython
+set PYTHON=python
+python --version >nul 2>&1
+if not errorlevel 1 goto checkversion
 set PYTHON=py
-goto foundpython
+py --version >nul 2>&1
+if errorlevel 1 goto nopython
+
+:checkversion
+rem Python 3.11+, same as the Docker image
+%PYTHON% -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1
+if errorlevel 1 goto nopython
+
+rem Own environment, so Toadstone's packages don't touch the system Python
+if exist .venv\Scripts\python.exe goto installdeps
+echo Creating a Python environment in .venv...
+%PYTHON% -m venv .venv
+if errorlevel 1 goto venvfailed
 
 :installdeps
-echo Installing dependencies...
-pip install -r requirements.txt
-playwright install chromium
-goto rundirect
+echo Installing Python packages from requirements.txt...
+.venv\Scripts\python -m pip install --quiet -r requirements.txt
+if errorlevel 1 goto depsfailed
+
+echo Installing Playwright browser...
+.venv\Scripts\python -m playwright install chromium
+if errorlevel 1 goto depsfailed
+
+rem main.py opens the browser itself once the server is up
+echo Starting Toadstone on http://localhost:%PORT%...
+.venv\Scripts\python main.py -l --port %PORT%
+exit /b
+
+:venvfailed
+echo.
+echo ERROR: Could not create the Python environment in .venv.
+echo.
+pause
+exit /b 1
+
+:depsfailed
+echo.
+echo ERROR: Failed to install Toadstone's dependencies. The messages above say why.
+echo.
+pause
+exit /b 1
 
 :nopython
 echo.
-echo ERROR: Neither Docker nor Python found!
+echo ERROR: Neither Docker nor Python 3.11+ found!
 echo.
 echo Please install one of:
 echo - Docker Desktop: https://www.docker.com/products/docker-desktop

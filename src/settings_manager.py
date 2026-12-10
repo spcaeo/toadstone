@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 
+from src.core import tls_trust
 from src.utils.url_params import DEFAULT_TRACKING_PARAMS
 
 class SettingsManager:
@@ -28,7 +29,9 @@ class SettingsManager:
         # user: Crawler, Export, Issue Exclusion tabs
         user_settings = [
             # Crawler tab
-            'maxDepth', 'maxUrls', 'crawlDelay', 'followRedirects', 'crawlExternalLinks',
+            'maxDepth', 'maxUrls', 'crawlDelay', 'followRedirects',
+            'followOffsiteRedirects', 'crawlExternalLinks', 'checkExternalLinks',
+            'trustedCaFile', 'pinnedSpkiList',
             'ignoreTrackingParams', 'stripQueryParams', 'keepLastCrawls',
             'auditSitemaps', 'analyseLinkGraph', 'auditCms', 'cmsExpectedAuthor',
             'headerChecks',
@@ -37,7 +40,7 @@ class SettingsManager:
             'googleClientId', 'googleClientSecret', 'googleRefreshToken',
             'searchConsoleProperty', 'analyticsPropertyId',
             'agentMode', 'agentModel', 'agentMaxPages', 'agentCliCommand',
-            'webhookUrl', 'staleAfterMonths',
+            'webhookUrl', 'staleAfterMonths', 'maxRelatedUrls',
             'mainTextIgnoreSelectors', 'linkClusters',
             # Export tab
             'exportFormat', 'exportFields',
@@ -59,7 +62,11 @@ class SettingsManager:
             'enableJavaScript', 'jsWaitTime', 'jsTimeout', 'jsBrowser', 'jsHeadless',
             'jsUserAgent', 'jsViewportWidth', 'jsViewportHeight', 'jsMaxConcurrentPages',
             # Custom CSS tab
-            'customCSS'
+            'customCSS',
+            # Extraction tab
+            'customExtractors',
+            # Crawler tab, but writes to disk like JavaScript rendering loads the server
+            'archiveWarc'
         ]
 
         # admin: all settings including Advanced tab
@@ -90,7 +97,31 @@ class SettingsManager:
             'maxUrls': 5000000,
             'crawlDelay': 1,
             'followRedirects': True,
+            # Follow a redirect that leaves the host being crawled. True is
+            # the long-standing behaviour: the hop is made once so the
+            # destination is recorded. Turn it off to confine a crawl to one
+            # host - what a staging copy needs when its server, or its own
+            # markup, points at the live site.
+            'followOffsiteRedirects': True,
             'crawlExternalLinks': False,
+            # HEAD-check external link targets for the External tab's status
+            # column when external crawling is off (upstream's behaviour).
+            # Off sends nothing to other hosts: what a staging copy needs when
+            # its markup links to the live site it must not touch.
+            'checkExternalLinks': True,
+            'archiveWarc': False,
+            # Trust for an origin whose certificate no public root
+            # signed - a staging site behind a private CA. Empty is off,
+            # and off is the only behaviour that existed before: a crawl
+            # of such a site fails on every fetch.
+            #
+            # Two stores because the crawl has two HTTP stacks. The CA
+            # file is what requests verifies against; the pins are what
+            # Chromium waives certificate errors for. Neither is a
+            # bypass - a different certificate still fails - which is
+            # the whole reason this is a pin and not ignore_https_errors.
+            'trustedCaFile': '',
+            'pinnedSpkiList': '',
             'ignoreTrackingParams': True,
             'keepLastCrawls': 0,
             'auditSitemaps': True,
@@ -122,6 +153,17 @@ class SettingsManager:
             'webhookUrl': '',
             'mainTextIgnoreSelectors': 'header, nav, footer, aside, .cookie, .breadcrumb',
             'linkClusters': '',
+            # How many affected URLs a site-wide finding may name in
+            # evidence.related_urls. A fault on 300 pages is reported as
+            # one finding carrying the count and this many examples, and
+            # the ones it leaves out cannot be recovered afterwards: the
+            # crawl's page records (images, links, headings) exist only in
+            # memory while it runs, and the stored rows keep scalars. So
+            # the list has to be complete at report time or it is lost.
+            # 50 stays the default: raising it enlarges every grouped
+            # finding and every row written to the issues store, which is
+            # not something to do to an existing install by surprise.
+            'maxRelatedUrls': 50,
             'staleAfterMonths': 12,
             'stripQueryParams': ', '.join(DEFAULT_TRACKING_PARAMS),
 
@@ -174,6 +216,10 @@ class SettingsManager:
 
             # Custom CSS styling
             'customCSS': '',
+
+            # Custom extraction rules: list of
+            # {name, type: css|xpath, selector, mode, attribute}
+            'customExtractors': [],
 
             # Issue exclusion patterns
             'issueExclusionPatterns': '''# WordPress admin & system paths
@@ -413,6 +459,18 @@ class SettingsManager:
             # Only validate the filtered settings that the user is allowed to change
             test_settings = {**self.default_settings}
             test_settings.update(filtered_settings)
+            # Said before the boolean validator, because a path or a
+            # certificate pin needs a reason: "Invalid settings provided"
+            # cannot tell anyone which of 44 characters is wrong, and a
+            # pin nobody can see the fault in is a pin that gets pasted
+            # in again as hex.
+            trust_problem = tls_trust.settings_problem(test_settings)
+            if trust_problem:
+                return False, trust_problem
+
+            extractor_errors = self.extractor_errors(test_settings.get('customExtractors'))
+            if extractor_errors:
+                return False, "Custom extraction: " + "; ".join(extractor_errors)
             if not self.validate_settings(test_settings):
                 return False, "Invalid settings provided"
 
@@ -460,6 +518,13 @@ class SettingsManager:
         fresh_defaults = self._get_default_settings()
         return self.save_settings(fresh_defaults)
 
+    @staticmethod
+    def extractor_errors(rules):
+        """Problems with the custom extraction rules, as messages"""
+        from src.core.custom_extractor import normalize_rules
+        _, errors = normalize_rules(rules if rules is not None else [])
+        return errors
+
     def validate_settings(self, settings):
         """Validate settings values"""
         try:
@@ -474,6 +539,7 @@ class SettingsManager:
                 'maxUrls': (1, 5000000),
                 'keepLastCrawls': (0, 1000),
                 'staleAfterMonths': (1, 120),
+                'maxRelatedUrls': (1, 10000),
                 'crawlDelay': (0, 60),
                 'timeout': (1, 120),
                 'retries': (0, 10),
@@ -499,6 +565,12 @@ class SettingsManager:
             for key in required_strings:
                 if key in settings and not settings[key].strip():
                     return False
+
+            # Trust scoped to a private CA. Empty passes: it is the
+            # default, and a default that cannot be saved would make
+            # every other setting unsavable with it.
+            if tls_trust.settings_problem(settings):
+                return False
 
             # Validate export fields is a list
             if 'exportFields' in settings and not isinstance(settings['exportFields'], list):
@@ -528,7 +600,12 @@ class SettingsManager:
             'max_urls': settings['maxUrls'],
             'delay': settings['crawlDelay'],
             'follow_redirects': settings['followRedirects'],
+            'follow_offsite_redirects': settings.get('followOffsiteRedirects', True),
+            'trusted_ca_file': settings.get('trustedCaFile') or '',
+            'pinned_spki_list': settings.get('pinnedSpkiList') or '',
             'crawl_external': settings['crawlExternalLinks'],
+            'check_external_links': bool(settings.get('checkExternalLinks', True)),
+            'archive_warc': bool(settings.get('archiveWarc', False)),
             'ignore_tracking_params': settings['ignoreTrackingParams'],
             'keep_last_crawls': settings['keepLastCrawls'],
             'audit_sitemaps': settings['auditSitemaps'],
@@ -565,6 +642,7 @@ class SettingsManager:
                               if c.strip()] or None,
             'webhook_url': settings['webhookUrl'],
             'stale_after_months': settings['staleAfterMonths'],
+            'max_related_urls': settings.get('maxRelatedUrls', 50),
             'strip_query_params': [p.strip() for p in settings['stripQueryParams'].split(',') if p.strip()],
             'user_agent': settings['userAgent'],
             'timeout': settings['timeout'],
@@ -598,7 +676,8 @@ class SettingsManager:
             'js_max_concurrent_pages': settings['jsMaxConcurrentPages'],
             'issue_exclusion_patterns': [p.strip() for p in settings['issueExclusionPatterns'].split('\n') if p.strip()],
             'enable_duplication_check': settings['enableDuplicationCheck'],
-            'duplication_threshold': settings['duplicationThreshold']
+            'duplication_threshold': settings['duplicationThreshold'],
+            'custom_extractors': settings.get('customExtractors') or []
         }
 
     def _parse_custom_headers(self, headers_text):

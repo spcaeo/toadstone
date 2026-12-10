@@ -439,6 +439,15 @@ def test_the_two_agent_kinds_nothing_could_reach():
     missing = client.get('/api/fixer/brief').get_json()
     result('a request without a crawl id is refused', not missing.get('success'))
 
+    private = Flask(__name__)
+    private.register_blueprint(create_blueprint(
+        lambda fn: fn, lambda crawl_id: issues, lambda: {'agent_mode': 'none'},
+        lambda crawl_id: False))
+    other = private.test_client()
+    result("someone else's crawl is 'not found' to the brief and to a run",
+           other.get('/api/fixer/brief?crawl_id=1').status_code == 404
+           and other.post('/api/fixer/run', json={'crawl_id': 1}).status_code == 404)
+
     # the monitor now decides whether a change is worth an alert
     from src.core.agents import monitor
     quiet = monitor.assess({'new': [], 'fixed': [], 'counts': {}}, 10, 10,

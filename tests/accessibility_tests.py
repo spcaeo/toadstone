@@ -192,6 +192,92 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+CSP_PAGE = (b'<!doctype html><html><head><title>t</title></head><body>'
+            b'<img src="/x.png"><a href="#"></a><button></button>'
+            b'<script>window.__ownScript = 1;</script></body></html>')
+
+
+class CspHandler(http.server.BaseHTTPRequestHandler):
+    """A page with a strict policy, served the way a real nginx would."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'self'; script-src 'self'")
+        self.send_header('Content-Length', str(len(CSP_PAGE)))
+        self.end_headers()
+        self.wfile.write(CSP_PAGE)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_a_strict_csp_does_not_stop_the_engine():
+    """axe has to load with the page's own policy left in force.
+
+    `add_script_tag` injects an inline <script>, which any `script-src`
+    without 'unsafe-inline' refuses - so on a site with a strict CSP axe never
+    loaded and every page reported that the engine could not run instead of
+    its findings. 223 pages of one pre-launch build did exactly that, and the
+    build's own CSP was only half deployed at the time, so the count was the
+    half that had it.
+
+    The fix must not be `bypass_csp`. That also lets the page's own blocked
+    scripts run, so the render stops matching what a reader gets and every
+    other rendered check starts measuring a page nobody sees. This test pins
+    both halves: axe runs, AND the page's own inline script stays blocked.
+
+    The port is 0 and read back; a fixed port here would collide with the
+    other server in this file.
+    """
+    name = test_a_strict_csp_does_not_stop_the_engine.__name__
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        print(f'  SKIP  {name}: playwright is not installed')
+        return
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), CspHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    async def run():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            try:
+                page = await browser.new_page()
+                await page.goto(f'http://127.0.0.1:{port}/', wait_until='load')
+                collected = await accessibility.collect(page, {'enabled': True})
+                own_ran = await page.evaluate('!!window.__ownScript')
+                return collected, own_ran
+            finally:
+                await browser.close()
+
+    try:
+        collected, own_ran = asyncio.run(run())
+    except Exception as exc:
+        print(f'  SKIP  {name}: could not drive a browser ({type(exc).__name__})')
+        server.shutdown()
+        return
+    server.shutdown()
+
+    issues = accessibility.check({'accessibility': collected},
+                                 f'http://127.0.0.1:{port}/')
+    slugs = {i['check'] for i in issues}
+    checks = {
+        'the engine ran rather than reporting that it could not':
+            not collected.get('error'),
+        'and it found the planted faults':
+            'a11y_image-alt' in slugs,
+        "the page's own inline script is still blocked, so the render is honest":
+            own_ran is False,
+    }
+    failures = [why for why, ok in checks.items() if not ok]
+    result(name, not failures,
+           '; '.join(failures) + f' | error={collected.get("error")} slugs={sorted(slugs)}')
+
+
 def test_live_against_a_real_browser():
     try:
         from playwright.async_api import async_playwright
@@ -261,6 +347,7 @@ TESTS = (
     test_the_engine_is_actually_vendored,
     test_disabled_by_default,
     test_live_against_a_real_browser,
+    test_a_strict_csp_does_not_stop_the_engine,
 )
 
 

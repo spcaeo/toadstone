@@ -26,6 +26,10 @@ Two deliberate boundaries with that sitemap module:
   * ``sitemap_lastmod`` still takes part in the mismatch comparison (that
     comparison is the whole point of the check) and still gates stale_content.
 
+The same principle - a source only takes part in a check it can be wrong
+about - keeps the HTTP Last-Modified header out of the mismatch comparison. It
+is a fact about the file, not a claim about the content; see MODIFIED_SOURCES.
+
 ``now`` is injectable on every entry point so tests do not drift.
 """
 
@@ -37,6 +41,12 @@ from src.utils.issue_factory import make_issue
 
 CATEGORY = 'Freshness'
 
+# How many affected URLs the one crawl-wide finding in this module names in its
+# evidence. Callers pass the configured value; this is the fallback for a direct
+# call, and it matches the `max_related_urls` default every other check module
+# carries. Defined up here because it is a default argument further down.
+MAX_RELATED_URLS = 50
+
 # A JSON-LD node counts as "article-ish" - i.e. a node that is expected to
 # carry dates - when its @type is one of these, or ends in "Article"/"Page"
 # (TechArticle, MedicalWebPage, ... all inherit the same date properties).
@@ -45,12 +55,27 @@ ARTICLE_TYPES = frozenset({
     'socialmediaposting', 'webpage', 'blog',
 })
 
-# Sources compared against each other by modified_date_mismatch, in the order
-# they are listed in the issue details.
+# Sources modified_date_mismatch reads, in the order it lists them.
 MODIFIED_SOURCES = (
     'jsonld_modified',
     'meta_modified',
     'http_last_modified',
+    'sitemap_lastmod',
+    'visible_updated',
+)
+
+# Of those, the ones actually compared against each other: the ones that assert
+# when the *content* was edited. HTTP Last-Modified is deliberately not among
+# them. It is a transport and filesystem fact - on a static host or behind a
+# CDN every page carries the moment the build wrote the file - so weighing it
+# equally with the authored dates reports the deploy rather than a disagreement
+# about the content. On one 464-page build it fired on 294 pages, every one a
+# false positive, while the header held three distinct values sitewide; with it
+# excluded, none of the 294 exceeded the tolerance. The header is still listed
+# in the issue, labelled as not compared, because a reader wants to see it.
+COMPARED_MODIFIED_SOURCES = (
+    'jsonld_modified',
+    'meta_modified',
     'sitemap_lastmod',
     'visible_updated',
 )
@@ -86,6 +111,9 @@ SOURCE_LABELS = {
 
 # A clock a few minutes fast is not a content defect.
 FUTURE_SKEW = timedelta(minutes=5)
+
+# How much of an instant a date with no time of day covers (see _window_spread).
+DATE_ONLY_WINDOW = timedelta(days=1)
 
 # Visible-date formats, tried in order. Every one of them is timezone-less.
 TEXT_DATE_FORMATS = (
@@ -124,6 +152,11 @@ _VISIBLE_PUBLISHED = re.compile(
 # A trailing timezone, for telling "2026-01-05T10:00:00" (naive, a defect on a
 # JSON-LD date) from "2026-01-05T10:00:00Z".
 _HAS_TZ = re.compile(r'(?:Z|GMT|UTC|UT|[A-Z]{3}|[+-]\d{2}:?\d{2})\s*$')
+
+# A clock time anywhere in the value. Without one, the value names a day
+# rather than an instant - "Oct 28, 2026", "2026-10-28" - and parses to
+# midnight, which _window_spread has to know about.
+_HAS_TIME = re.compile(r'\d{1,2}:\d{2}')
 
 _ORDINAL = re.compile(r'(\d{1,2})(?:st|nd|rd|th)\b', re.IGNORECASE)
 
@@ -397,13 +430,19 @@ def date_issues(page, sitemap_lastmod=None, now=None,
     return issues
 
 
-def date_issues_for_crawl(pages, sitemap_lastmod=None, base_url=None, **options):
-    """date_issues over many pages, plus the checks that need the whole crawl."""
+def date_issues_for_crawl(pages, sitemap_lastmod=None, base_url=None,
+                          max_related_urls=MAX_RELATED_URLS, **options):
+    """date_issues over many pages, plus the checks that need the whole crawl.
+
+    ``max_related_urls`` is named rather than left in ``options`` because the
+    per-page checks never see it: only the crawl-wide finding below reports a
+    list of affected URLs.
+    """
     pages = pages or []
     issues = []
     for page in pages:
         issues.extend(date_issues(page, sitemap_lastmod, **options))
-    issues.extend(_dates_from_one_machine_run(pages, base_url))
+    issues.extend(_dates_from_one_machine_run(pages, base_url, max_related_urls))
     return issues
 
 
@@ -472,7 +511,8 @@ def _clock_read_dates(url, dates):
     )]
 
 
-def _dates_from_one_machine_run(pages, base_url=None):
+def _dates_from_one_machine_run(pages, base_url=None,
+                                max_related_urls=MAX_RELATED_URLS):
     """Many pages claiming to be published inside the same few seconds.
 
     A publication is something a person does; a build or a seeder is a loop.
@@ -522,7 +562,7 @@ def _dates_from_one_machine_run(pages, base_url=None):
         offending_value=f'{len(best)}@{best[0][0].isoformat()}',
         evidence={'found': f'{len(best)} pages within {span:.1f}s',
                   'expected': 'dates describing when each page was published',
-                  'related_urls': urls[:50]},
+                  'related_urls': urls[:max_related_urls]},
         how_to_fix=('Store a publication date per page when it first goes live and '
                     'never rewrite it. If these pages really were published in one '
                     'batch, give them all the same timestamp and accept this issue.'),
@@ -597,32 +637,46 @@ def _invalid_formats(url, dates):
 
 
 def _mismatch(url, dates, tolerance_hours):
-    """Two "last modified" sources that disagree by more than the tolerance."""
+    """Two dates claiming when the content changed that disagree too far apart.
+
+    Only the sources that make that claim are compared - see
+    COMPARED_MODIFIED_SOURCES for why the HTTP header is not one of them - and
+    at least two of them have to be present and parsed, because one source on
+    its own cannot contradict anything.
+    """
     present = [(key, dates[key]) for key in MODIFIED_SOURCES
                if dates.get(key) and dates[key]['parsed'] is not None]
-    if len(present) < 2:
+    compared = [(key, entry) for key, entry in present
+                if key in COMPARED_MODIFIED_SOURCES]
+    if len(compared) < 2:
         return []
 
-    moments = [entry['parsed'] for _, entry in present]
-    spread = max(moments) - min(moments)
+    spread = _window_spread([entry for _, entry in compared])
     tolerance = timedelta(hours=tolerance_hours)
     if spread <= tolerance:
         return []
 
-    listed = '; '.join(f'{SOURCE_LABELS[key]}={entry["raw"]}' for key, entry in present)
+    listed = '; '.join(f'{SOURCE_LABELS[key]}={entry["raw"]}' for key, entry in compared)
     compact = '; '.join(f'{key}={entry["raw"]}' for key, entry in present)
+    shown_only = '; '.join(f'{SOURCE_LABELS[key]}={entry["raw"]}'
+                           for key, entry in present
+                           if key not in COMPARED_MODIFIED_SOURCES)
+    aside = (f' Shown but not compared: {shown_only} - that header records when '
+             'the file was last written, not when the content was edited.'
+             if shown_only else '')
     return [make_issue(
         url=url,
         check='modified_date_mismatch',
         severity='warning',
         category=CATEGORY,
         issue='Modified Date Mismatch',
-        details=(f'This page reports {len(present)} different last-modified '
-                 f'dates, {_describe_spread(spread)} apart (tolerance '
-                 f'{tolerance_hours}h): {listed}.'),
+        details=(f'This page states {len(compared)} different dates for when its '
+                 f'content last changed, {_describe_spread(spread)} apart '
+                 f'(tolerance {tolerance_hours}h): {listed}.{aside}'),
         offending_value=compact,
         evidence={
-            'expected': f'all last-modified sources within {tolerance_hours}h of each other',
+            'expected': (f'all sources stating when the content changed within '
+                         f'{tolerance_hours}h of each other'),
             'found': compact,
         },
         how_to_fix=('Make one source authoritative - usually the CMS modified '
@@ -774,6 +828,30 @@ def _months_between(earlier, later):
     if later.day < earlier.day:
         months -= 1
     return max(months, 0)
+
+
+def _window_spread(entries):
+    """The widest disagreement in a set of dates, in the units they were stated.
+
+    A date with no time of day is one claim told at a coarser precision, not a
+    claim about midnight: "Oct 28, 2026" in the copy and
+    2026-10-28T09:49:12+00:00 in the JSON-LD say the same thing. Read as
+    midnight it sits up to 24h from any same-day timestamp, which is apples to
+    oranges and the only reason the tolerance has to be a whole day wide. So a
+    date-only source covers the day it names, and two sources disagree by
+    however far apart their windows are - nothing when they overlap.
+    """
+    starts, ends = [], []
+    for entry in entries:
+        starts.append(entry['parsed'])
+        ends.append(entry['parsed'] + DATE_ONLY_WINDOW
+                    if _is_date_only(entry['raw']) else entry['parsed'])
+    return max(max(starts) - min(ends), timedelta(0))
+
+
+def _is_date_only(raw):
+    """True when the value names a day rather than an instant."""
+    return isinstance(raw, str) and not _HAS_TIME.search(raw)
 
 
 def _describe_spread(delta):

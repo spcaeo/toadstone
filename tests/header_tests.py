@@ -629,6 +629,39 @@ def test_grouping_above_the_threshold():
     result('grouping: three pages stay as three issues', len(issues) == 3, str(len(issues)))
 
 
+def test_the_related_url_cap_is_honoured_and_configurable():
+    """A grouped finding names as many pages as the crawl was configured to keep.
+
+    This is the measured fault: on a 464-page crawl, empty_alt_on_content_image
+    said "304 pages" and named 50, and the other 254 could not be recovered
+    afterwards - the crawl's page records live only in memory while it runs and
+    the stored rows keep scalars. So the length of that list is the whole of
+    what the user gets, and it has to be settable.
+
+    Both halves are asserted. The default half matters as much as the raised
+    one: a default that had drifted upward would quietly enlarge every grouped
+    finding, and every row written to the issues store, on every install.
+    """
+    pages = [page(f'{BASE}/p{n}', {'strict-transport-security': ''})
+             for n in range(120)]
+
+    capped = find(run(pages), 'missing_hsts')
+    raised = find(run(pages, max_related_urls=500), 'missing_hsts')
+
+    checks = {
+        'the default names 50 of the 120': (
+            len(capped) == 1 and len(capped[0]['evidence']['related_urls']) == 50),
+        'a raised cap names all 120': (
+            len(raised) == 1 and len(raised[0]['evidence']['related_urls']) == 120),
+        'the count is 120 either way': (
+            capped and raised
+            and capped[0]['evidence']['found'] == raised[0]['evidence']['found'] == '120'),
+    }
+    failures = [why for why, passed in checks.items() if not passed]
+    result('the related-url cap is honoured and configurable', not failures,
+           '; '.join(failures))
+
+
 def test_every_issue_is_well_formed():
     pages = [page(f'{BASE}/', {'strict-transport-security': 'max-age=1',
                                'content-security-policy': "script-src 'unsafe-inline' "
@@ -773,6 +806,7 @@ TESTS = (
     test_pagination_orphaned_page,
     test_a_pagination_cycle_does_not_hang,
     test_grouping_above_the_threshold,
+    test_the_related_url_cap_is_honoured_and_configurable,
     test_every_issue_is_well_formed,
     test_ids_are_stable_and_specific,
     test_checks_can_be_switched_off,

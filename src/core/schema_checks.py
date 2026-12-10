@@ -42,6 +42,19 @@ CATEGORY = 'Structured Data'
 # "1." / "1)" / "-" / bullet at the start of a question
 _NUMBERING_RE = re.compile(r'^\s*(?:\d+\s*[.)\]]|[-–—•*])\s*')
 
+# Typographic characters a publishing pipeline substitutes, mapped to the
+# ASCII the author typed. Used only when comparing schema text against
+# visible copy - see _fold.
+_PUNCTUATION_FOLD = str.maketrans({
+    '‘': "'", '’': "'", '‚': "'", '‛': "'",
+    '“': '"', '”': '"', '„': '"', '‟': '"',
+    '′': "'", '″': '"', '´': "'", '`': "'",
+    '‐': '-', '‑': '-', '‒': '-', '–': '-',
+    '—': '-', '―': '-', '−': '-',
+    '…': '...', ' ': ' ', ' ': ' ', ' ': ' ',
+    '​': '', '‌': '', '‍': '', '﻿': '',
+})
+
 _SNIPPET = 200
 
 _SPECS = (
@@ -140,8 +153,25 @@ def _norm(text):
     return re.sub(r'\s+', ' ', str(text or '')).strip()
 
 
+def _fold(text):
+    """`_norm`, plus typographic punctuation flattened to its ASCII twin.
+
+    Hand-authored JSON-LD and rendered copy disagree about punctuation far
+    more often than they disagree about words: a CMS or a Markdown pipeline
+    turns a straight apostrophe into a curly one in the visible text while
+    the schema block keeps what the author typed. Comparing byte for byte
+    then reports a mismatch on "board's" vs "board’s", which is not one.
+
+    Found on a 466-page site where this check fired on 338 pages: every one
+    of the 26 sampled mismatches was punctuation, and every answer body was
+    present in the copy. Only for comparison - messages still quote the
+    page's own characters.
+    """
+    return _norm(text).translate(_PUNCTUATION_FOLD)
+
+
 def _unnumbered(text):
-    return _NUMBERING_RE.sub('', _norm(text)).casefold()
+    return _NUMBERING_RE.sub('', _fold(text)).casefold()
 
 
 def _as_list(value):
@@ -244,17 +274,19 @@ def _faq(url, page, nodes, buckets):
     headings = [_norm(h.get('text')) for h in (page.get('headings') or [])
                 if isinstance(h, dict) and _norm(h.get('text'))]
 
+    visible_folded = _fold(visible)
     for question in questions:
+        question_folded = _fold(question)
         near = [heading for heading in headings
                 if _unnumbered(heading) == _unnumbered(question)]
         if near:
-            if any(heading == question for heading in near):
+            if any(_fold(heading) == question_folded for heading in near):
                 continue
             found = near[0]
             detail = (f'The page shows "{found}" but the FAQ markup says "{question}" - '
                       'they must match character for character.')
         else:
-            if question in visible:
+            if question_folded in visible_folded:
                 continue
             found = ''
             detail = (f'The FAQ markup asks "{question}", which does not appear in the '

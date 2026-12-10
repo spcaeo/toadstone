@@ -6,7 +6,14 @@ let defaultSettings = {
     maxUrls: 5000000,
     crawlDelay: 1,
     followRedirects: true,
+    followOffsiteRedirects: true,
     crawlExternalLinks: false,
+    checkExternalLinks: true,
+    // Trust for an https origin behind a private CA. Empty in both is off,
+    // which is how every crawl behaved before they existed. Neither is a
+    // bypass: a certificate that is not the one named still fails.
+    trustedCaFile: '',
+    pinnedSpkiList: '',
     ignoreTrackingParams: true,
     keepLastCrawls: 0,
     auditSitemaps: true,
@@ -19,7 +26,9 @@ let defaultSettings = {
     mainTextIgnoreSelectors: 'header, nav, footer, aside, .cookie, .breadcrumb',
     linkClusters: '',
     staleAfterMonths: 12,
+    maxRelatedUrls: 50,
     stripQueryParams: 'utm_*, gclid, gbraid, wbraid, fbclid, msclkid, mc_cid, mc_eid, _ga, _gl, ref, igshid, yclid, dclid, ttclid, li_fat_id, s_kwcid, vero_id, hsa_*',
+    archiveWarc: false,
 
     // Request settings
     userAgent: 'Toadstone/1.0 (Web Crawler)',
@@ -79,6 +88,9 @@ let defaultSettings = {
 
     // Custom CSS styling
     customCSS: '',
+
+    // Custom extraction rules
+    customExtractors: [],
 
     // Issue exclusion patterns
     issueExclusionPatterns: `# WordPress admin & system paths
@@ -381,11 +393,17 @@ function applyTierRestrictions(tier) {
     const tierTabs = {
         'guest': [],  // No settings tabs for guests
         'user': ['crawler', 'google', 'export', 'issues'],
-        'extra': ['crawler', 'google', 'export', 'issues', 'filters', 'requests', 'customcss', 'javascript'],
-        'admin': ['crawler', 'google', 'requests', 'filters', 'export', 'javascript', 'issues', 'customcss', 'integrations', 'advanced']
+        'extra': ['crawler', 'google', 'export', 'issues', 'filters', 'requests', 'customcss', 'javascript', 'extraction'],
+        'admin': ['crawler', 'google', 'requests', 'filters', 'export', 'javascript', 'extraction', 'issues', 'customcss', 'integrations', 'advanced']
     };
 
     const allowedTabs = tierTabs[tier] || [];
+
+    // Archiving sits in the Crawler tab but needs the same tier as JavaScript rendering
+    const archiveWarcGroup = document.getElementById('archiveWarcGroup');
+    if (archiveWarcGroup) {
+        archiveWarcGroup.style.display = allowedTabs.includes('javascript') ? 'block' : 'none';
+    }
 
     // Hide/show tab buttons based on tier
     const allTabButtons = document.querySelectorAll('.settings-tab-btn');
@@ -469,6 +487,8 @@ function populateSettingsForm() {
         checkbox.checked = currentSettings.exportFields.includes(checkbox.value);
     });
 
+    renderExtractorRows(currentSettings.customExtractors || []);
+
     // Show/hide proxy settings
     const enableProxy = currentSettings.enableProxy;
     const proxySettings = document.getElementById('proxySettings');
@@ -525,11 +545,13 @@ function collectSettingsFromForm() {
 
     // Collect regular form fields
     const formFields = [
-        'maxDepth', 'maxUrls', 'crawlDelay', 'followRedirects', 'crawlExternalLinks',
+        'maxDepth', 'maxUrls', 'crawlDelay', 'followRedirects',
+        'followOffsiteRedirects', 'crawlExternalLinks', 'checkExternalLinks', 'archiveWarc',
+        'trustedCaFile', 'pinnedSpkiList',
         'ignoreTrackingParams', 'stripQueryParams', 'keepLastCrawls',
         'auditSitemaps', 'analyseLinkGraph', 'auditCms', 'cmsExpectedAuthor',
         'headerChecks',
-        'renderedChecks', 'webhookUrl', 'staleAfterMonths',
+        'renderedChecks', 'webhookUrl', 'staleAfterMonths', 'maxRelatedUrls',
         'mainTextIgnoreSelectors', 'linkClusters',
         'userAgent', 'timeout', 'retries', 'acceptLanguage', 'respectRobotsTxt', 'allowCookies', 'discoverSitemaps', 'enablePageSpeed', 'googleApiKey',
         'includeExtensions', 'excludeExtensions', 'includePatterns', 'excludePatterns', 'maxFileSize', 'crawlImages',
@@ -560,7 +582,138 @@ function collectSettingsFromForm() {
     const exportFieldsCheckboxes = document.querySelectorAll('input[name="exportFields"]:checked');
     settings.exportFields = Array.from(exportFieldsCheckboxes).map(cb => cb.value);
 
+    settings.customExtractors = collectExtractorRows();
+
     return settings;
+}
+
+// ---- Custom extraction rule editor ----
+
+const EXTRACT_MODE_LABELS = {
+    text: 'Text',
+    inner_html: 'Inner HTML',
+    outer_html: 'Outer HTML',
+    attribute: 'Attribute'
+};
+
+function renderExtractorRows(rules) {
+    const container = document.getElementById('extractorRows');
+    if (!container) return;
+    container.innerHTML = '';
+    (rules.length ? rules : [{}]).forEach(rule => addExtractorRow(rule));
+    setExtractorError('');
+}
+
+function addExtractorRow(rule = {}) {
+    const container = document.getElementById('extractorRows');
+    if (!container) return;
+
+    const row = document.createElement('div');
+    row.className = 'extractor-row';
+
+    const name = document.createElement('input');
+    name.type = 'text';
+    name.className = 'ex-name';
+    name.placeholder = 'e.g. Price';
+    name.value = rule.name || '';
+
+    const type = document.createElement('select');
+    type.className = 'ex-type';
+    [['css', 'CSS'], ['xpath', 'XPath']].forEach(([value, label]) => {
+        type.add(new Option(label, value, false, (rule.type || 'css') === value));
+    });
+
+    const selector = document.createElement('input');
+    selector.type = 'text';
+    selector.className = 'ex-selector';
+    selector.spellcheck = false;
+    selector.value = rule.selector || '';
+
+    const mode = document.createElement('select');
+    mode.className = 'ex-mode';
+    Object.entries(EXTRACT_MODE_LABELS).forEach(([value, label]) => {
+        mode.add(new Option(label, value, false, (rule.mode || 'text') === value));
+    });
+
+    const attribute = document.createElement('input');
+    attribute.type = 'text';
+    attribute.className = 'ex-attribute';
+    attribute.placeholder = 'e.g. content';
+    attribute.value = rule.attribute || '';
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'ex-remove';
+    remove.title = 'Remove extractor';
+    remove.textContent = '×';
+    remove.onclick = () => {
+        row.remove();
+        if (!container.children.length) addExtractorRow();
+    };
+
+    const sync = () => {
+        selector.placeholder = type.value === 'xpath'
+            ? "e.g. //span[@class='price']" : 'e.g. .product .price';
+        attribute.disabled = mode.value !== 'attribute';
+    };
+    type.addEventListener('change', sync);
+    mode.addEventListener('change', sync);
+    sync();
+
+    row.append(name, type, selector, mode, attribute, remove);
+    container.appendChild(row);
+}
+
+function collectExtractorRows() {
+    return Array.from(document.querySelectorAll('#extractorRows .extractor-row'))
+        .map(row => ({
+            name: row.querySelector('.ex-name').value.trim(),
+            type: row.querySelector('.ex-type').value,
+            selector: row.querySelector('.ex-selector').value.trim(),
+            mode: row.querySelector('.ex-mode').value,
+            attribute: row.querySelector('.ex-attribute').value.trim()
+        }))
+        .filter(rule => rule.name || rule.selector);
+}
+
+function setExtractorError(message) {
+    const el = document.getElementById('extractorError');
+    if (el) el.textContent = message;
+}
+
+// Browser-side syntax check for instant feedback. The server
+// re-validates with its own parsers (soupsieve, lxml).
+function validateExtractors(rules) {
+    const errors = [];
+    const seen = new Set();
+    rules.forEach(rule => {
+        const label = rule.name || rule.selector;
+        if (!(rule.name && rule.selector)) {
+            errors.push(`Extractor "${label}" needs both a name and a selector`);
+            return;
+        }
+        if (seen.has(rule.name)) {
+            errors.push(`Extractor name "${rule.name}" is used twice`);
+        }
+        seen.add(rule.name);
+        if (rule.mode === 'attribute' && !rule.attribute) {
+            errors.push(`Extractor "${rule.name}" needs an attribute name`);
+        }
+        try {
+            if (rule.type === 'xpath') {
+                document.createExpression(rule.selector);
+            } else {
+                document.createDocumentFragment().querySelector(rule.selector);
+            }
+        } catch (e) {
+            const kind = rule.type === 'xpath' ? 'XPath' : 'CSS selector';
+            errors.push(`Extractor "${rule.name}" has an invalid ${kind}`);
+        }
+    });
+    if (rules.length > 30) {
+        errors.push('At most 30 extractors are allowed');
+    }
+    return errors;
 }
 
 function saveSettings() {
@@ -711,6 +864,22 @@ function validateSettings(settings) {
         }
     }
 
+    /* A certificate pin is base64 of a SHA-256: 43 characters and one '='.
+     * Checked here as well as on the server because the mistake someone
+     * actually makes is pasting the hex digest, which Chromium accepts in
+     * silence and then rejects every certificate against - so the symptom is
+     * a TLS error on every page and nothing pointing at this field. */
+    (settings.pinnedSpkiList || '').split(/[,\n]/).map(p => p.trim()).filter(Boolean)
+        .forEach(pin => {
+            if (!/^[A-Za-z0-9+/]{43}=$/.test(pin)) {
+                errors.push(/^[0-9a-fA-F]{64}$/.test(pin)
+                    ? `Certificate pin "${pin.slice(0, 12)}..." is the hex digest. `
+                      + 'Chromium needs the base64 form (44 characters ending in "=")'
+                    : `"${pin}" is not a certificate pin: base64 of the SHA-256 of the `
+                      + 'DER SubjectPublicKeyInfo, 44 characters ending in "="');
+            }
+        });
+
     // Validate proxy URL if proxy is enabled
     if (settings.enableProxy && settings.proxyUrl) {
         try {
@@ -729,6 +898,10 @@ function validateSettings(settings) {
     if (settings.exportFields.length === 0) {
         errors.push('At least one export field must be selected');
     }
+
+    const extractorErrors = validateExtractors(settings.customExtractors || []);
+    setExtractorError(extractorErrors.join('. '));
+    errors.push(...extractorErrors);
 
     return {
         valid: errors.length === 0,

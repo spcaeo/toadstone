@@ -19,6 +19,28 @@ from src.core import header_checks
 class AnalysisPassesMixin:
     """Everything the crawler works out after the fetching is done."""
 
+    def _max_related_urls(self):
+        """How many affected URLs one grouped finding may name.
+
+        A site-wide fault is reported as a single finding carrying the
+        count plus a sample in `evidence.related_urls`. Every check module
+        defaults that sample to 50, and the ones it leaves out are gone:
+        the page records this crawl is reading from live only in memory,
+        and the rows written to the database keep scalars. So the number
+        has to be settled here, at report time.
+
+        Read from the crawler config rather than left to each module's own
+        DEFAULTS, so one setting moves all of them at once. Coerced and
+        floored here because the value ends up as a slice index: a float
+        arriving from a settings form would raise inside every grouped
+        check rather than in one place.
+        """
+        try:
+            value = int(self.config.get('max_related_urls', 50))
+        except (TypeError, ValueError):
+            return 50
+        return max(1, value)
+
     def _detect_duplication_issues(self, duplication_threshold):
         """Run duplication detection and journal/track/batch the new issues"""
         self._journal_new_issues(
@@ -31,15 +53,18 @@ class AnalysisPassesMixin:
         Also fills sitemap_lastmod, which the freshness checks read, so this
         runs before them.
         """
-        if not self.config.get('audit_sitemaps', True) or not self.base_url:
+        # List mode checks a list, not a site: no sitemap requests at all
+        if (not self.config.get('audit_sitemaps', True) or not self.base_url
+                or self.config.get('list_mode')):
             return
 
         def run():
             from src.core import sitemap_audit
             outcome = sitemap_audit.audit_site(
-                self.session, self.base_url, self.crawl_results,
+                self._paced_session(), self.base_url, self.crawl_results,
                 robots_checker=self._check_robots_txt if self.config.get('respect_robots') else None,
-                config={'timeout': self.config.get('timeout', 10)},
+                config={'timeout': self.config.get('timeout', 10),
+                        'max_related_urls': self._max_related_urls()},
                 previous_entries=self._previous_sitemap_entries())
             self.sitemap_lastmod = {
                 url: entry.get('lastmod')
@@ -77,6 +102,38 @@ class AnalysisPassesMixin:
             print(f"Could not load the previous crawl's pages: {e}")
             return None
 
+    def _report_refused_redirects(self):
+        """Redirects not followed because they left the crawl's host.
+
+        A guard that silently drops requests turns into a crawl that stops at
+        some pages for no stated reason, which is the same failure as a
+        crawl that quietly returns nothing when robots.txt cannot be read.
+        """
+        refused = list(getattr(self.session, 'refused_redirects', []) or [])
+        if not refused:
+            return
+        from src.utils.issue_factory import make_issue
+        hosts = sorted({target.split('/')[2] for _, target in refused
+                        if '//' in target})
+        first = refused[0]
+        issue = make_issue(
+            first[0], 'redirect_left_the_crawl', 'info', 'Technical',
+            'Redirect Off the Crawled Host Not Followed',
+            f'{len(refused)} redirect(s) pointed at a host this crawl is not '
+            f'scoped to ({", ".join(hosts) or "another host"}) and were not '
+            f'followed, so those URLs are recorded as the redirect they '
+            f'returned rather than as the page they point at.',
+            evidence={'found': f'{len(refused)} refused',
+                      'expected': 'a redirect that stays on the crawled host',
+                      'related_urls': [target for _, target in refused][:20]},
+            how_to_fix=('Nothing, if the crawl was meant to stay on this host - '
+                        'this is the guard working. Enable external link '
+                        'crawling to follow them, or point the crawl at the '
+                        'host the redirects lead to.'))
+        print(f'Refused redirects: {len(refused)} (hosts: {", ".join(hosts)})')
+        with self.issue_detector.issues_lock:
+            self.issue_detector.detected_issues.append(issue)
+
     def _run_technical_checks(self):
         """The standard technical checklist over the whole crawl"""
         if not self.config.get('technical_checks', True) or not self.base_url:
@@ -90,7 +147,9 @@ class AnalysisPassesMixin:
                 config={'robots_checker': self._check_robots_txt
                                           if self.config.get('respect_robots') else None,
                         'sitemap_urls': set(self.sitemap_lastmod) or None,
-                        'tracking_params': self._get_strip_params()})
+                        'max_related_urls': self._max_related_urls(),
+                        'tracking_params': self._get_strip_params(),
+                        'exclude_target': self.issue_detector._should_exclude})
             print(f"Technical checks: {len(found)} issue(s)")
             with self.issue_detector.issues_lock:
                 self.issue_detector.detected_issues.extend(found)
@@ -109,7 +168,8 @@ class AnalysisPassesMixin:
             links = self.link_manager.all_links if self.link_manager else []
             found = header_checks.header_issues(
                 self.crawl_results, links, self.base_url,
-                config={'tracking_params': self._get_strip_params()})
+                config={'tracking_params': self._get_strip_params(),
+                        'max_related_urls': self._max_related_urls()})
             print(f"Header checks: {len(found)} issue(s)")
             with self.issue_detector.issues_lock:
                 self.issue_detector.detected_issues.extend(found)
@@ -227,12 +287,11 @@ class AnalysisPassesMixin:
                      else rendered_checks.check(observations, url, config))
             if not found:
                 return
+            # Journalled, tracked and batched with the page's other issues
+            # when the row is accepted (_take_new_issues): batching them here
+            # as well saved every one twice.
             with self.issue_detector.issues_lock:
                 self.issue_detector.detected_issues.extend(found)
-            self.event_log.emit_many('issue', found)
-            self.user_memory.track_issues(found)
-            if self.db_save_enabled:
-                self.unsaved_issues.extend(found)
         except Exception as e:
             print(f"Rendered checks failed for {url}: {e}")
 
@@ -247,7 +306,10 @@ class AnalysisPassesMixin:
             graph = link_graph.build_graph(self.crawl_results, links, self.base_url,
                                            cluster_patterns=self.config.get('link_clusters'))
             link_graph.click_depth(graph, self.base_url)
-            found = link_graph.analyse(graph, config=self.config.get('link_graph'))
+            found = link_graph.analyse(
+                graph,
+                config={'max_related_urls': self._max_related_urls(),
+                        **(self.config.get('link_graph') or {})})
             self.link_clusters = link_graph.cluster_summary(graph)
             print(f"Link graph: {len(graph.get('nodes', []))} pages, {len(found)} issue(s)")
             with self.issue_detector.issues_lock:
@@ -260,15 +322,17 @@ class AnalysisPassesMixin:
 
     def _audit_cms(self):
         """Read-only CMS check: what the CMS holds vs what the site serves"""
-        if not self.config.get('audit_cms', True) or not self.base_url:
+        if (not self.config.get('audit_cms', True) or not self.base_url
+                or self.config.get('list_mode')):
             return
 
         def run():
             from src.core import cms_wordpress
             outcome = cms_wordpress.audit_site(
-                self.session, self.base_url, self.crawl_results,
+                self._paced_session(), self.base_url, self.crawl_results,
                 config={'expected_author': self.config.get('cms_expected_author'),
                         'auth_header': self.config.get('cms_auth_header'),
+                        'max_related_urls': self._max_related_urls(),
                         'timeout': self.config.get('timeout', 10)},
                 sitemap_urls=set(self.sitemap_lastmod) or None)
             if not outcome.get('available'):
@@ -425,7 +489,8 @@ class AnalysisPassesMixin:
                 sitemap_lastmod=self.sitemap_lastmod,
                 base_url=self.base_url,
                 stale_after_months=self.config.get('stale_after_months', 12),
-                tolerance_hours=self.config.get('date_tolerance_hours', 24))
+                tolerance_hours=self.config.get('date_tolerance_hours', 24),
+                max_related_urls=self._max_related_urls())
             with self.issue_detector.issues_lock:
                 self.issue_detector.detected_issues.extend(found)
 

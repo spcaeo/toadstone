@@ -339,6 +339,24 @@
                             </div>
                         </div>
                     </div>
+
+                    <div class="filter-group">
+                        <div class="filter-header" id="railIndexability">Indexability</div>
+                        <div class="filter-subgroup" role="group" aria-labelledby="railIndexability">
+                            <div class="filter-item" onclick="toggleFilter('indexable')" role="button" tabindex="0" aria-pressed="false" title="Internal URLs that return 200 with no noindex and a self-referencing (or no) canonical. Set when the crawl finishes.">
+                                <span class="facet-box" aria-hidden="true"></span>
+                                <i class="facet-icon" data-icon="check-circle" data-icon-size="14"></i>
+                                <span class="filter-name">Indexable</span>
+                                <span class="filter-count" id="indexable-count">0</span>
+                            </div>
+                            <div class="filter-item" onclick="toggleFilter('non_indexable')" role="button" tabindex="0" aria-pressed="false" title="Redirected, error, blocked by robots.txt, noindex (meta or X-Robots-Tag) or canonicalised. Set when the crawl finishes.">
+                                <span class="facet-box" aria-hidden="true"></span>
+                                <i class="facet-icon" data-icon="x-circle" data-icon-size="14"></i>
+                                <span class="filter-name">Non-Indexable</span>
+                                <span class="filter-count" id="non_indexable-count">0</span>
+                            </div>
+                        </div>
+                    </div>
                 </div>
 
                 <details class="rail-details" id="railStats" open>
@@ -747,6 +765,7 @@
             <span class="status-right">
                 <span class="status-summary" id="statusSummary"></span>
                 <span class="status-time" id="crawlTime">00:00</span>
+                <span class="status-release" id="releaseLine" title="Toadstone release">{{ release_line }}</span>
             </span>
         </footer>
     </div>
@@ -877,6 +896,7 @@
                     <button class="settings-tab-btn" onclick="switchSettingsTab('filters')">Filters</button>
                     <button class="settings-tab-btn" onclick="switchSettingsTab('export')">Export</button>
                     <button class="settings-tab-btn" onclick="switchSettingsTab('javascript')">JavaScript</button>
+                    <button class="settings-tab-btn" onclick="switchSettingsTab('extraction')">Extraction</button>
                     <button class="settings-tab-btn" onclick="switchSettingsTab('issues')">Issue Exclusion</button>
                     <button class="settings-tab-btn" onclick="switchSettingsTab('customcss')">Custom CSS</button>
                     <button class="settings-tab-btn" onclick="switchSettingsTab('integrations')">Integrations</button>
@@ -916,10 +936,46 @@
 
                         <div class="setting-group">
                             <label class="checkbox-label">
+                                <input type="checkbox" id="followOffsiteRedirects" checked>
+                                Follow Redirects Off This Host
+                            </label>
+                            <span class="setting-help">Off confines the crawl to one host. Turn it off when crawling a staging copy whose redirects or markup point at the live site</span>
+                        </div>
+
+                        <div class="setting-group">
+                            <label for="trustedCaFile">Trusted CA certificate file</label>
+                            <input type="text" id="trustedCaFile" placeholder="/path/to/staging-ca.pem">
+                            <span class="setting-help">For an https site whose certificate was signed by a private CA. Page fetches verify against this one CA instead of the public root store. Leave empty for ordinary sites</span>
+                        </div>
+
+                        <div class="setting-group">
+                            <label for="pinnedSpkiList">Pinned certificate keys (rendered pages)</label>
+                            <input type="text" id="pinnedSpkiList" placeholder="qvvNQmsUNWIBSZ5CR0gVZBdqBuUEfTRkpLDEC2XDLJ4=">
+                            <span class="setting-help">Comma-separated base64 SHA-256 SubjectPublicKeyInfo pins — the same form as an HPKP pin. The renderer accepts a certificate error only for a chain holding one of these keys; any other certificate still fails. Chromium only. Get one with: openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64</span>
+                        </div>
+
+                        <div class="setting-group">
+                            <label class="checkbox-label">
                                 <input type="checkbox" id="crawlExternalLinks">
                                 Crawl External Links
                             </label>
                             <span class="setting-help">Include external domains in crawl</span>
+                        </div>
+
+                        <div class="setting-group">
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="checkExternalLinks" checked>
+                                Check External Link Status
+                            </label>
+                            <span class="setting-help">When external links are not crawled, still send each one a HEAD request so the External tab shows its status. Turn off to send nothing to other sites, for example a staging copy that links to the live site.</span>
+                        </div>
+
+                        <div class="setting-group" id="archiveWarcGroup">
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="archiveWarc">
+                                Save pages as a web archive (WARC)
+                            </label>
+                            <span class="setting-help">Also saves each page's CSS, scripts, images and fonts. Download it from the crawl history and open it in ReplayWeb.page. Uses disk space and slows the crawl. Needs the JavaScript rendering tier.</span>
                         </div>
 
                         <div class="setting-group">
@@ -992,6 +1048,12 @@
                             <label for="staleAfterMonths">Stale after (months)</label>
                             <input type="number" id="staleAfterMonths" min="1" max="120" value="12">
                             <span class="setting-help">Sitemap pages not updated in this long are listed as "update these next"</span>
+                        </div>
+
+                        <div class="setting-group">
+                            <label for="maxRelatedUrls">URLs listed per site-wide finding</label>
+                            <input type="number" id="maxRelatedUrls" min="1" max="10000" value="50">
+                            <span class="setting-help">A fault on many pages is one finding naming this many of them. The rest cannot be recovered after the crawl, so raise this if you need the full list</span>
                         </div>
 
                         <div class="setting-group">
@@ -1356,6 +1418,42 @@
                                     Robots Meta
                                 </label>
                                 <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="x_robots_tag">
+                                    X-Robots-Tag Header
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="indexability">
+                                    Indexability
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="indexability_status">
+                                    Indexability Status
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="inlinks">
+                                    Unique Inlinks
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="outlinks">
+                                    Unique Internal Outlinks
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="link_score">
+                                    Link Score
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="in_sitemap">
+                                    In Sitemap
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="h1_count">
+                                    H1 Count
+                                </label>
+                                <label class="checkbox-label">
+                                    <input type="checkbox" name="exportFields" value="custom_extraction">
+                                    Custom Extraction (one column per extractor)
+                                </label>
+                                <label class="checkbox-label">
                                     <input type="checkbox" name="exportFields" value="issues_detected">
                                     Issues Detected (separate export)
                                 </label>
@@ -1439,6 +1537,34 @@
                     </div>
                 </div>
 
+                <!-- Custom Extraction Settings -->
+                <div id="extraction-settings" class="settings-tab-content">
+                    <h3>Custom Extraction</h3>
+                    <p class="setting-help">Pull any value out of every crawled HTML page with a CSS selector or an XPath expression: prices, SKUs, authors, publish dates, schema fields, tracking IDs. Each extractor becomes a column in exports: tick Custom Extraction under Settings, Export.</p>
+
+                    <div class="setting-group">
+                        <div class="extractor-head">
+                            <span>Name</span><span>Type</span><span>Selector / expression</span><span>Extract</span><span>Attribute</span><span></span>
+                        </div>
+                        <div id="extractorRows" class="extractor-rows"></div>
+                        <div class="extractor-actions">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="addExtractorRow()">+ Add extractor</button>
+                            <span id="extractorError" class="extractor-error" role="alert"></span>
+                        </div>
+                    </div>
+
+                    <div class="setting-group">
+                        <div style="background: rgba(139, 92, 246, 0.1); border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 6px; padding: 12px; line-height: 1.7;">
+                            <strong>Examples</strong><br>
+                            CSS <code>.product-price</code> with <em>Text</em> reads the visible price<br>
+                            CSS <code>link[rel=alternate]</code> with <em>Attribute</em> <code>hreflang</code> lists hreflang codes<br>
+                            XPath <code>//meta[@property='article:published_time']/@content</code> reads a publish date<br>
+                            XPath <code>count(//a[contains(@href,'/product/')])</code> counts product links<br>
+                            Selectors run on the raw HTML, or on the rendered DOM when JavaScript rendering is on. Up to 50 matches per extractor are kept.
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Issue Exclusion Settings -->
                 <div id="issues-settings" class="settings-tab-content">
                     <h3>Issue Exclusion Patterns</h3>
@@ -1450,7 +1576,7 @@
                             <textarea id="issueExclusionPatterns" rows="14" placeholder="/admin/*
 /wp-admin/*
 *.json"></textarea>
-                            <span class="setting-help">Use * for wildcards. Examples: /admin/*, *.json, /test/*</span>
+                            <span class="setting-help">Use * for wildcards. Paths: /admin/*, *.json. Query parameters: ?s=*. Domains: what3words.com (with subdomains) or example.com/blog/*. Matching pages raise no issues, and links or images pointing to them aren't reported as broken.</span>
                             <div class="field-row field-row-actions">
                                 <button type="button" class="btn btn-secondary btn-sm" onclick="resetIssueExclusions()"><i data-icon="refresh" data-icon-size="14"></i>Reset to Defaults</button>
                                 <span class="setting-help">Restore the default exclusion patterns</span>

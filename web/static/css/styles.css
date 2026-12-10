@@ -491,6 +491,37 @@ hr { border:0; border-top:1px solid var(--border-subtle); }
 .subbar-spacer { flex:1 1 auto; min-width:var(--sp-4); }
 
 /* --- main --------------------------------------------------------------- */
+
+/* --- custom extraction rule editor (Settings > Extraction) -----------------
+   From upstream LibreCrawl, on this file's tokens. */
+.extractor-head,
+.extractor-row {
+  display:grid;
+  grid-template-columns:1.1fr 0.8fr 2.4fr 1fr 1fr 32px;
+  gap:var(--sp-3);
+  align-items:center;
+}
+.extractor-head {
+  margin-bottom:var(--sp-2);
+  font-size:var(--fs-xs);
+  font-weight:var(--fw-semibold);
+  color:var(--text-secondary);
+}
+.extractor-rows { display:flex; flex-direction:column; gap:var(--sp-3); }
+.extractor-row .ex-selector { font-family:var(--font-mono); }
+.extractor-row input:disabled { opacity:.4; }
+.ex-remove {
+  width:32px; height:32px;
+  border:1px solid var(--border);
+  border-radius:var(--radius-sm, 6px);
+  background:transparent;
+  color:var(--text-secondary);
+  font-size:18px; line-height:1;
+  cursor:pointer;
+}
+.ex-remove:hover, .ex-remove:focus-visible { color:var(--danger); border-color:var(--danger); }
+.extractor-actions { display:flex; align-items:center; gap:var(--sp-4); margin-top:var(--sp-3); }
+.extractor-error { color:var(--danger); font-size:var(--fs-xs); }
 .main-content {
   display:flex;
   flex:1 1 auto;
@@ -3078,6 +3109,7 @@ input[type="checkbox"]:disabled, input[type="radio"]:disabled { opacity:.45; cur
 .status-right { display:flex; align-items:center; gap:var(--sp-5); flex:0 0 auto; }
 .status-summary { font-family:var(--font-mono); color:var(--text-tertiary); }
 .status-time { font-family:var(--font-mono); color:var(--text-tertiary); }
+.status-release { margin-left:var(--sp-4); font-size:11px; color:var(--text-tertiary); white-space:nowrap; }
 
 /* --- settings form furniture ------------------------------------------------- */
 .settings-section-title {

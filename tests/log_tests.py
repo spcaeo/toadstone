@@ -374,6 +374,19 @@ def test_findings_can_be_kept_on_the_crawl_but_only_when_asked():
     result('with nowhere to keep them it still reports what it found',
            answer.get('success') and answer.get('kept') is False)
 
+    # someone else's crawl is not found: nothing read from it, nothing written
+    saved.clear()
+    private = Flask(__name__)
+    private.register_blueprint(create_blueprint(
+        lambda fn: fn, lambda crawl_id: pages,
+        lambda crawl_id, issues: saved.append((crawl_id, len(issues))),
+        lambda crawl_id: False))
+    refused = private.test_client().post('/api/logs/analyse', data={
+        'log': (_io.BytesIO(log), 'access.log'), 'crawl_id': '7', 'keep': 'true'},
+        content_type='multipart/form-data')
+    result("a crawl this session may not see is 'not found', and nothing is kept on it",
+           refused.status_code == 404 and not saved, str(refused.status_code))
+
 
 TESTS = (
     test_findings_can_be_kept_on_the_crawl_but_only_when_asked,

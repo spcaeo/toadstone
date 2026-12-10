@@ -170,36 +170,48 @@ _HELPERS = """
     return parts.join(' > ');
   };
   const lcText = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+  // All whitespace removed, not collapsed: textContent runs words together
+  // across element boundaries ("try monday.com" + "Partner link" becomes
+  // "monday.compartner") while innerText puts a break there, so the two
+  // readings of one block differ by exactly the spaces.
+  const lcSquash = (s) => (s || '').replace(/\\s+/g, '').toLowerCase();
+  // Text that a transition or animation will bring in is waiting to appear
+  // (scroll-in effects, carousel slides, tab panels, sticky bars), not content
+  // kept from a reader. `prop` is the property the rule hides it with.
+  const lcWaitingToAppear = (el, cs, prop) => {
+    const transitions = cs.transitionProperty || '';
+    if (transitions.indexOf(prop) >= 0 || transitions.indexOf('all') >= 0) return true;
+    if ((cs.animationName || 'none') !== 'none') return true;
+    let node = el, hops = 0;
+    while (node && hops < 12) {
+      const cls = ((node.className && node.className.baseVal !== undefined
+                    ? node.className.baseVal : node.className) || '') + ' ' + (node.id || '');
+      if (/carousel|swiper|slick|slider|tab-pane|tabpanel|accordion|marquee/i.test(cls)) {
+        return true;
+      }
+      if (node.getAttribute && (node.getAttribute('role') === 'tabpanel'
+          || node.hasAttribute('data-carousel'))) {
+        return true;
+      }
+      node = node.parentElement;
+      hops += 1;
+    }
+    return false;
+  };
   const lcHiddenReason = (el) => {
     const cs = getComputedStyle(el);
     if (cs.display === 'none') return 'display:none';
-    if (cs.visibility === 'hidden' || cs.visibility === 'collapse') return 'visibility:' + cs.visibility;
+    if (cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+      // A sticky bar or slide-in panel is held off screen with
+      // visibility:hidden and revealed by a transition, exactly as others use
+      // opacity. Found on a site where three such elements - a scroll-in CTA
+      // and two closed dialogs - made this check fire on all 466 pages.
+      const pending = lcWaitingToAppear(el, cs, 'visibility');
+      return (pending ? 'pending:' : '') + 'visibility:' + cs.visibility;
+    }
     if (parseFloat(cs.opacity || '1') < 0.05) {
-      // Text at opacity:0 that carries a transition or animation on opacity is
-      // waiting to appear (scroll-in effects, carousel slides, tab panels) -
-      // it is not hidden content, so mark it and let the check decide.
-      const animates =
-        (cs.transitionProperty || '').indexOf('opacity') >= 0 ||
-        (cs.transitionProperty || '').indexOf('all') >= 0 ||
-        (cs.animationName || 'none') !== 'none';
-      let inSlider = false;
-      let node = el, hops = 0;
-      while (node && hops < 12) {
-        const cls = ((node.className && node.className.baseVal !== undefined
-                      ? node.className.baseVal : node.className) || '') + ' ' + (node.id || '');
-        if (/carousel|swiper|slick|slider|tab-pane|tabpanel|accordion|marquee/i.test(cls)) {
-          inSlider = true;
-          break;
-        }
-        if (node.getAttribute && (node.getAttribute('role') === 'tabpanel'
-            || node.hasAttribute('data-carousel'))) {
-          inSlider = true;
-          break;
-        }
-        node = node.parentElement;
-        hops += 1;
-      }
-      return (animates || inSlider ? 'pending:' : '') + 'opacity:' + cs.opacity;
+      const pending = lcWaitingToAppear(el, cs, 'opacity');
+      return (pending ? 'pending:' : '') + 'opacity:' + cs.opacity;
     }
     if (parseFloat(cs.fontSize || '16') <= 0) return 'font-size:0';
     const indent = parseFloat(cs.textIndent || '0');
@@ -217,24 +229,40 @@ _HELPERS = """
   // <script> inside it, which is how a JSON-LD block came to be reported as
   // hidden prose. Walk the subtree instead and take only what a reader could
   // have read.
+  // Document order, by descending into each child as it is met. The first
+  // version used an array as a stack and popped it, which returned a block's
+  // parts back to front: a referral CTA came out as "Partner link: ... Power
+  // Up Your Projects with". That made every snippet in a report read
+  // backwards, and it made this text impossible to match against the page's
+  // own innerText, which is how a visible responsive twin went unnoticed.
   const lcProseText = (el) => {
-    let out = '';
-    const walk = [el];
+    const parts = [];
     let seen = 0;
-    while (walk.length && seen < 400) {
-      const node = walk.pop();
+    const visit = (node) => {
+      if (seen >= 400) return;
       seen += 1;
       for (const child of node.childNodes) {
-        if (child.nodeType === 3) out += ' ' + child.nodeValue;
-        else if (child.nodeType === 1 && !lcSkip(child.tagName)) walk.push(child);
+        if (child.nodeType === 3) parts.push(child.nodeValue);
+        else if (child.nodeType === 1 && !lcSkip(child.tagName)) visit(child);
       }
-    }
-    return lcText(out);
+    };
+    visit(el);
+    return lcText(parts.join(' '));
   };
-  // Collapsed disclosure widgets and closed menus are how a page is meant to
-  // work, not content kept from a reader.
+  // Collapsed disclosure widgets, closed menus and dialogs waiting to be
+  // opened are how a page is meant to work, not content kept from a reader.
+  // A <dialog> without `open`, a [popover] before it is shown and anything
+  // carrying the `hidden` attribute all hold copy that appears on a user
+  // action: an exit-intent modal and a CTA dialog shipped on every page of a
+  // real site put this check on all 466 of them.
   const lcInCollapsed = (el) =>
     !!(el.closest && (el.closest('details:not([open])') ||
+                      el.closest('dialog:not([open])') ||
+                      el.closest('[popover]') ||
+                      el.closest('[hidden]') ||
+                      el.closest('[role="dialog"]') ||
+                      el.closest('[role="alertdialog"]') ||
+                      el.closest('[aria-modal="true"]') ||
                       el.closest('[aria-expanded="false"]') ||
                       el.closest('[aria-hidden="true"]')));
   const lcInChrome = (el) =>
@@ -255,7 +283,17 @@ _IMAGES_JS = _script("""
     const r = img.getBoundingClientRect();
     if (r.width < opts.minRenderedPx && r.height < opts.minRenderedPx) continue;
     const top = r.top + window.scrollY;
+    // How much of the image a reader actually sees before scrolling. An image
+    // whose last few pixels cross the fold line is not what delays the largest
+    // paint: a row of 72px badges peeking 34px into a 1080px viewport once put
+    // this check on 320 pages while the real hero was already eager.
+    const visiblePx = Math.max(0, Math.min(r.bottom, fold) - Math.max(r.top, 0));
+    const visibleWide = Math.max(0, Math.min(r.right, window.innerWidth) - Math.max(r.left, 0));
+    const viewportArea = Math.max(1, window.innerWidth * fold);
     out.push({
+      fold_visible_ratio: r.height > 0
+        ? Math.round((visiblePx / r.height) * 100) / 100 : 0,
+      fold_area_share: Math.round(((visiblePx * visibleWide) / viewportArea) * 10000) / 10000,
       selector: lcSelector(img),
       src: img.currentSrc || img.getAttribute('src') || '',
       alt: img.getAttribute('alt'),
@@ -319,6 +357,9 @@ _HEADINGS_JS = _script("""
 
 _VISIBILITY_JS = _script("""
   const hidden = [], chunks = [];
+  // innerText is the reader's view: it omits display:none subtrees entirely.
+  // So if a hidden block's copy is in here, some other element is showing it.
+  const onScreen = lcSquash(document.body.innerText || '');
   const stack = [document.body];
   let seen = 0;
   while (stack.length && seen < opts.maxElements) {
@@ -338,6 +379,7 @@ _VISIBILITY_JS = _script("""
           reason: reason,
           chars: text.length,
           text: text.slice(0, opts.maxSnippet),
+          visible_elsewhere: text.length > 0 && onScreen.includes(lcSquash(text)),
           is_chrome: tag === 'HEADER' || tag === 'NAV' || tag === 'FOOTER' || lcInChrome(el)
         });
       }
@@ -627,13 +669,27 @@ def _normalize_jsonld(block):
 
 
 def _normalize_text(text):
-    return re.sub(r'\s+', ' ', unescape(text or '')).strip().lower()
+    """Collapse whitespace in text the browser has already decoded.
+
+    Deliberately does not unescape. Rendered text comes out of the DOM, where
+    the browser has already turned `&amp;parameter2` into `&parameter2`;
+    decoding that again eats an ampersand the page merely displays, because
+    HTML5 allows an entity without its semicolon. `&para` inside
+    "&parameter2" becomes a pilcrow, and the needle "\u00b6meter2" is then
+    missing from a haystack that correctly reads "&parameter2".
+    """
+    return re.sub(r'\s+', ' ', text or '').strip().lower()
 
 
 def _html_to_text(raw_html):
+    """The served HTML as text, unescaped exactly once - as a browser does.
+
+    Tags go first: unescaping first would turn `&lt;script&gt;` into a tag
+    and strip the words it was quoting.
+    """
     stripped = _BLOCK_RE.sub(' ', raw_html or '')
     stripped = _COMMENT_RE.sub(' ', stripped)
-    return _normalize_text(_TAG_RE.sub(' ', stripped))
+    return _normalize_text(unescape(_TAG_RE.sub(' ', stripped)))
 
 
 def text_missing_from_html(chunks, raw_html, config=None):
@@ -768,10 +824,21 @@ def _chrome_findings(obs, cfg):
 def _hidden_text_findings(obs, cfg):
     """Text in the markup that a reader never sees - reported once per page.
 
-    Two things are deliberately NOT reported. Text waiting on a transition or
+    Three things are deliberately NOT reported. Text waiting on a transition or
     animation (scroll-in effects) appears as soon as the reader reaches it, and
     a carousel slide or tab panel is hidden by design; flagging either buried
     the real findings under a hundred rows of a site's own animation.
+
+    The third is a responsive variant: a site that ships an inline block for
+    narrow screens and a rail block for wide ones hides one of them at every
+    width, by design, and the reader sees the copy either way. The test is
+    whether the same words are in `document.body.innerText`, which is the
+    reader's view - it omits `display:none` subtrees - so a hidden block whose
+    copy is in it is being shown by its sibling. 146 pages of one pre-launch
+    build reported a monday.com referral CTA this way: `.rcta--inline` is
+    `display:none` above 861px and `.rcta--rail` is `display:none !important`
+    below 860px, so exactly one is on screen at any size and neither is hidden
+    from anybody.
     """
     blocks = []
     for item in (obs.get('hidden_text') or []):
@@ -781,6 +848,8 @@ def _hidden_text_findings(obs, cfg):
             continue
         if str(item.get('reason') or '').startswith('pending:'):
             continue
+        if item.get('visible_elsewhere'):
+            continue  # a responsive variant of copy that is on screen anyway
         blocks.append(item)
 
     if not blocks:

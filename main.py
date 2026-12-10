@@ -13,6 +13,17 @@ import os
 import base64
 from io import StringIO, BytesIO
 from datetime import datetime, timedelta
+
+# UTF-8 output everywhere: Windows writes redirected output in cp1252, which
+# can't encode the log's emoji
+sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
+# Load .env before importing src modules: several of them (email_service's
+# SMTP settings, for one) read environment variables at import time.
+from dotenv import load_dotenv
+load_dotenv()
+
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory
 from flask_compress import Compress
 from functools import wraps
@@ -20,10 +31,8 @@ from src.crawler import WebCrawler
 from src.settings_manager import SettingsManager
 from src.auth_db import init_db, create_user, authenticate_user, get_user_by_id, log_guest_crawl, get_guest_crawls_last_24h, verify_user, set_user_tier, create_verification_token, verify_token, get_user_by_email
 from src.email_service import send_verification_email, send_welcome_email
-
-# Load environment variables from .env file
-from dotenv import load_dotenv
-load_dotenv()
+from src.zoho_oauth import ZohoOAuthConfig
+from src.api.crawl_access import can_access_crawl
 
 # Parse command line arguments
 parser = argparse.ArgumentParser(description='Toadstone - SEO Spider Tool')
@@ -58,9 +67,9 @@ parser.add_argument('--user-agent', default=None, metavar='STRING',
                     help='With --crawl: the User-Agent to send. Say who you '
                          'are and leave a way to be contacted.')
 parser.add_argument('--port', '-p', type=int, default=None,
-                    help='Port to serve on (default 5000, or the PORT environment '
-                         'variable). macOS AirPlay Receiver owns 5000 by default, '
-                         'so a Mac usually needs this.')
+                    help='Port to serve on (default: the PORT environment variable, '
+                         'else 5001 on macOS, where AirPlay Receiver owns 5000, '
+                         'and 5000 elsewhere).')
 args = parser.parse_args()
 
 LOCAL_MODE = args.local or os.getenv('LOCAL_MODE', '').lower() in ('true', '1', 'yes')
@@ -68,9 +77,24 @@ DISABLE_REGISTER = args.disable_register or os.getenv('REGISTRATION_DISABLED', '
 DISABLE_GUEST = args.disable_guest or os.getenv('DISABLE_GUEST', '').lower() in ('true', '1', 'yes')
 DEMO_MODE = args.demo or os.getenv('DEMO_MODE', '').lower() in ('true', '1', 'yes')
 SKIP_AUTH = args.dangerously_skip_auth or os.getenv('DANGEROUSLY_SKIP_AUTH', '').lower() in ('true', '1', 'yes')
-PORT = args.port or int(os.getenv('PORT') or 5000)
+# Viewing, loading or resuming a saved crawl holds all of its rows in memory at
+# once (a few KB each), so a crawl bigger than this is refused rather than
+# letting the process be killed for running out of memory.
+LOAD_MAX_ROWS = int(os.getenv('LOAD_MAX_ROWS', '500000'))
+
+# --port, then PORT, then 5001 on macOS (AirPlay Receiver holds 5000) or
+# 5000 elsewhere; a bad value stops with a plain message, not a traceback.
+DEFAULT_PORT = 5001 if sys.platform == 'darwin' else 5000
+try:
+    PORT = args.port or int(os.getenv('PORT') or DEFAULT_PORT)
+    if not 1 <= PORT <= 65535:
+        raise ValueError
+except ValueError:
+    sys.exit(f"Port must be a number from 1 to 65535, got {args.port or os.getenv('PORT')!r}")
+ZOHO = ZohoOAuthConfig(registration_disabled=DISABLE_REGISTER)
 
 app = Flask(__name__, template_folder='web/templates', static_folder='web/static')
+from src.release_info import register as register_release; register_release(app)  # noqa: E402,E702
 
 # In local mode the app is a development tool: pick up edited templates without
 # a restart. Jinja caches compiled templates otherwise, so a changed page keeps
@@ -227,6 +251,10 @@ if SKIP_AUTH:
     print("DO NOT use on a public network or production server!")
     print("=" * 60)
 
+# Email-not-configured and Zoho login notices
+from src.api.auth_routes import print_startup_notices  # noqa: E402
+print_startup_notices(LOCAL_MODE, SKIP_AUTH, ZOHO)
+
 def get_client_ip():
     """Get the real client IP address, checking Cloudflare headers first"""
     # Check Cloudflare header first
@@ -287,12 +315,14 @@ from src.api.fixer_routes import create_blueprint as _create_fixer_blueprint  # 
 app.register_blueprint(_create_fixer_blueprint(
     login_required,
     lambda crawl_id: _crawl_db.load_crawl_issues(crawl_id) or [],
-    lambda: get_session_settings().get_crawler_config()))
+    lambda: get_session_settings().get_crawler_config(),
+    lambda crawl_id: can_access_crawl(_crawl_db.get_crawl_by_id(crawl_id))))
 
 app.register_blueprint(_create_logs_blueprint(
     login_required,
     lambda crawl_id: _crawl_db.load_crawled_urls(crawl_id) or [],
-    _crawl_db.save_issues_batch))
+    _crawl_db.save_issues_batch,
+    lambda crawl_id: can_access_crawl(_crawl_db.get_crawl_by_id(crawl_id))))
 
 # Connecting a Google account by clicking a button, rather than by pasting
 # a refresh token into a form.
@@ -320,14 +350,16 @@ from src.api.session_routes import create_blueprint as _create_session_blueprint
 
 app.register_blueprint(_create_session_blueprint(
     login_required, lambda: get_or_create_crawler(),
-    lambda: get_session_settings(), DEMO_MODE))
+    lambda: get_session_settings(), DEMO_MODE,
+    load_max_rows=lambda: LOAD_MAX_ROWS))
 
 # Signing in and signing up, plus the three modes that bypass all of it.
 from src.api.auth_routes import create_blueprint as _create_auth_blueprint  # noqa: E402
 
 app.register_blueprint(_create_auth_blueprint(
     {'LOCAL_MODE': LOCAL_MODE, 'SKIP_AUTH': SKIP_AUTH,
-     'DISABLE_REGISTER': DISABLE_REGISTER, 'DISABLE_GUEST': DISABLE_GUEST},
+     'DISABLE_REGISTER': DISABLE_REGISTER, 'DISABLE_GUEST': DISABLE_GUEST,
+     'ZOHO': ZOHO},
     {'login_required': login_required,
      'get_client_ip': lambda *a: get_client_ip(*a),
      'auto_login_local_mode': lambda *a: auto_login_local_mode(*a),
@@ -339,12 +371,20 @@ app.register_blueprint(_create_auth_blueprint(
 # these are the shapes the UI and existing scripts already call.
 from src.api.legacy_exports import create_blueprint as _create_legacy_exports  # noqa: E402
 from src.api.legacy_exports import (  # noqa: E402,F401
-    XLSX_MIMETYPE, issue_matches_exclusion)
+    XLSX_MIMETYPE, filter_crawl_urls, flatten_custom_extraction, issue_matches_exclusion)
 
 app.register_blueprint(_create_legacy_exports(
     login_required, lambda: get_or_create_crawler(),
     lambda: get_session_settings(),
     lambda *a: filter_issues_by_exclusion_patterns(*a)))
+
+# N-gram analysis and the comparison of two saved crawls (from upstream
+# LibreCrawl, in their own module to keep this file under 1,000 lines)
+from src.api.analysis_routes import create_blueprint as _create_analysis_blueprint  # noqa: E402
+
+app.register_blueprint(_create_analysis_blueprint(
+    login_required, lambda: get_or_create_crawler(),
+    lambda: get_exclusion_patterns(get_session_settings())))
 
 # The MCP server, so an AI agent can drive a crawl through the same API a
 # person uses. Mounted here as well as over stdio; both reach Toadstone as
@@ -502,14 +542,6 @@ def get_exclusion_patterns(settings_manager):
     return [p.strip() for p in exclusion_patterns_text.split('\n') if p.strip()]
 
 
-    return json.dumps({
-        'export_date': time.strftime('%Y-%m-%d %H:%M:%S'),
-        'total_issues': len(issues),
-        'total_urls_with_issues': len(issues_by_url),
-        'issues_by_url': issues_by_url,
-        'all_issues': issues
-    }, indent=2)
-
 @app.route('/favicon.ico')
 def favicon():
     """Browsers ask for /favicon.ico whatever the page declares"""
@@ -557,6 +589,14 @@ def start_crawl():
     data = request.get_json()
     url = data.get('url')
 
+    # List mode: crawl exactly these URLs, follow no links
+    url_list = None
+    if data.get('mode') == 'list':
+        url_list = data.get('urls')
+        if not isinstance(url_list, list) or len(url_list) == 0:
+            return jsonify({'success': False, 'error': 'List mode needs at least one URL'})
+        url = url or str(url_list[0])
+
     if not url:
         return jsonify({'success': False, 'error': 'URL is required'})
 
@@ -596,8 +636,12 @@ def start_crawl():
         crawler.config['demo_mode'] = True
         crawler.config['demo_memory_limit_bytes'] = int(1.5 * 1024 * 1024 * 1024)  # 1.5GB
 
-    # Pass user_id and session_id for database persistence
-    success, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id)
+    # Pass user_id and session_id for database persistence. headless is for
+    # API clients that read the results back from the database and never
+    # watch the crawl live: nothing is journalled for a UI.
+    success, message = crawler.start_crawl(url, user_id=user_id, session_id=session_id,
+                                           url_list=url_list,
+                                           headless=data.get('headless') is True)
 
     # Store crawl_id in session
     if success and crawler.crawl_id:
@@ -605,7 +649,12 @@ def start_crawl():
         # Also log to old crawl_history for compatibility
         log_crawl_start(user_id, url)
 
-    return jsonify({'success': success, 'message': message, 'crawl_id': crawler.crawl_id})
+    response = {'success': success, 'message': message, 'crawl_id': crawler.crawl_id}
+    if not success:
+        response['error'] = message
+    elif url_list is not None:
+        response['list_count'] = crawler.stats['discovered']
+    return jsonify(response)
 
 @app.route('/api/stop_crawl', methods=['POST'])
 @login_required
@@ -619,11 +668,9 @@ def crawl_progress(crawl_id):
     from src.crawl_db import get_crawl_by_id
 
     crawl = get_crawl_by_id(crawl_id)
-    if not crawl:
+    # Someone else's crawl reads as missing (src/api/crawl_access.py)
+    if not can_access_crawl(crawl):
         return {'success': False, 'error': 'Crawl not found'}
-    user_id = session.get('user_id')
-    if user_id and crawl.get('user_id') not in (None, user_id):
-        return {'success': False, 'error': 'Unauthorized'}
 
     done = crawl.get('urls_crawled') or 0
     total = max(crawl.get('urls_discovered') or 0, done)
@@ -842,9 +889,9 @@ def main():
     print("=" * 60)
     print("Toadstone - SEO Spider")
     print("=" * 60)
-    print(f"\n🚀 Server starting on http://0.0.0.0:{PORT}")
-    print(f"🌐 Access from browser: http://localhost:{PORT}")
-    print(f"📱 Access from network: http://<your-ip>:{PORT}")
+    from src.bind_host import choose_bind_host
+    BIND_HOST = choose_bind_host(LOCAL_MODE)
+    print(f"\n🚀 Server starting on http://{BIND_HOST}:{PORT} (browser: http://localhost:{PORT})")
     print(f"\n✨ Multi-tenancy enabled - each browser session is isolated")
     print(f"💾 Settings stored in browser localStorage")
     print(f"\nPress Ctrl+C to stop the server\n")
@@ -866,7 +913,7 @@ def main():
     from waitress import serve
     print(f"Starting Toadstone on http://localhost:{PORT}")
     print("Using Waitress WSGI server with multi-threading support")
-    serve(app, host='0.0.0.0', port=PORT, threads=8)
+    serve(app, host=BIND_HOST, port=PORT, threads=8)
 
 def run_cli_crawl(url, fail_on=None, report_path=None,
                   max_urls=None, delay=None, user_agent=None):

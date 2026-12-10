@@ -23,13 +23,18 @@ from flask import Blueprint, jsonify, request
 from src.core.agents import fixer
 
 
-def create_blueprint(login_required, load_crawl_issues, get_config):
+def create_blueprint(login_required, load_crawl_issues, get_config, may_see_crawl=None):
     """Build the blueprint.
 
     `load_crawl_issues(crawl_id)` returns a crawl's issues; `get_config()`
     returns the current crawl settings, so the agent mode and model are
     whatever the person configured rather than a second copy of the defaults.
+    `may_see_crawl(crawl_id)` says whether this session may read that crawl;
+    a crawl it may not see answers 404, the same as one that does not exist.
     """
+    def refused(crawl_id):
+        return may_see_crawl is not None and not may_see_crawl(crawl_id)
+
     api = Blueprint('fixer_routes', __name__)
 
     def _agent_config():
@@ -47,6 +52,8 @@ def create_blueprint(login_required, load_crawl_issues, get_config):
         if not crawl_id:
             return jsonify({'success': False,
                             'error': 'crawl_id is required.'}), 400
+        if refused(crawl_id):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
         issues = load_crawl_issues(crawl_id) or []
         worth_fixing = fixer.fixable(issues)
         text = fixer.brief(worth_fixing, request.args.get('repo_path', ''),
@@ -69,6 +76,8 @@ def create_blueprint(login_required, load_crawl_issues, get_config):
         if not crawl_id:
             return jsonify({'success': False,
                             'error': 'crawl_id is required.'}), 400
+        if refused(int(crawl_id)):
+            return jsonify({'success': False, 'error': 'Crawl not found'}), 404
 
         issues = load_crawl_issues(int(crawl_id)) or []
         record = fixer.run(fixer.fixable(issues),

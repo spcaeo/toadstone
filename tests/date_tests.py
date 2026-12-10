@@ -17,6 +17,9 @@ Each test pins down one way a CMS lies about dates:
   6. stale content is reported only for pages the sitemap lists
   7. future dates and modified-before-published are errors
   8. issue ids are stable across runs and distinct per offending value
+  9. the HTTP Last-Modified header never creates a mismatch on its own, and a
+     genuine disagreement between authored dates is still reported
+ 10. a date with no time of day covers the day it names, not midnight
 """
 import os
 import sys
@@ -75,6 +78,42 @@ def checks(issues):
 
 def of(issues, check):
     return [i for i in issues if i['check'] == check]
+
+
+def test_the_related_url_cap_is_honoured_and_configurable():
+    """The one crawl-wide finding here names as many pages as it is allowed to.
+
+    This check had the 50 written into it as a literal rather than read from
+    config, so there was no value a caller could pass to see the rest. The
+    pages it leaves out are not recoverable afterwards - the crawl's page
+    records live only in memory while it runs - so the length of this list is
+    the whole of what the user gets.
+
+    Both halves are asserted. The default half matters as much as the raised
+    one: a default that had drifted upward would enlarge every grouped finding
+    and every row written to the issues store on every existing install.
+    """
+    loop = [page(json_ld=article(published=f'2026-10-17T12:22:38.{n:06d}+00:00',
+                                 modified='2026-11-01T00:00:00+00:00'),
+                 url=f'https://example.com/g{n}') for n in range(120)]
+
+    capped = of(date_issues_for_crawl(loop, {}, now=NOW), 'dates_from_one_machine_run')
+    raised = of(date_issues_for_crawl(loop, {}, max_related_urls=500, now=NOW),
+                'dates_from_one_machine_run')
+
+    checks_ = {
+        'the default names 50 of the 120': (
+            len(capped) == 1 and len(capped[0]['evidence']['related_urls']) == 50),
+        'a raised cap names all 120': (
+            len(raised) == 1 and len(raised[0]['evidence']['related_urls']) == 120),
+        'the count is 120 either way': (
+            capped and raised
+            and '120 pages' in capped[0]['details']
+            and '120 pages' in raised[0]['details']),
+    }
+    failures = [why for why, passed in checks_.items() if not passed]
+    result('plausibility: the related-url cap is honoured and configurable',
+           not failures, '; '.join(failures))
 
 
 def test_parse_date_accepts_every_format_we_meet():
@@ -288,6 +327,146 @@ def test_mismatch_tolerance():
            of(loose, 'modified_date_mismatch') == [], str(checks(loose)))
 
 
+# The 294 false positives came off a build dated late October, so "now" has to
+# sit after it or every one of those dates is also a future date.
+AFTER_DEPLOY = datetime(2026, 11, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+# The sitemap as that build wrote it: the same instant as the authored dates.
+BUILD_SITEMAP = {URL: '2026-10-28T09:49:12.000Z'}
+
+
+def static_build_page(**overrides):
+    """One page of the 464-page static build, in the shape it really had.
+
+    Four authored dates agreeing to the second, and an HTTP Last-Modified
+    stamped 02:02 the next morning because that is when the deploy wrote the
+    file. The header held three distinct values across the whole site; 294 of
+    these pages were reported as modified-date mismatches.
+    """
+    fields = {
+        'json_ld': article(published='2026-10-01T09:00:00+00:00',
+                           modified='2026-10-28T09:49:12+00:00'),
+        'meta': {'article:modified_time': '2026-10-28T09:49:12.000Z'},
+        'last_modified': 'Thu, 29 Oct 2026 02:02:02 GMT',
+        'main_text': 'Body copy. Updated on Oct 28, 2026. More body copy.',
+    }
+    fields.update(overrides)
+    return page(**fields)
+
+
+def test_the_deploy_stamp_is_not_an_editorial_claim():
+    issues = of(date_issues(static_build_page(), BUILD_SITEMAP, now=AFTER_DEPLOY),
+                'modified_date_mismatch')
+    result('deploy: the shape that produced 294 false positives is silent',
+           issues == [], str([i['details'] for i in issues]))
+
+    # The header on its own, isolated from the day-window question: two
+    # timestamped sources eight days apart, only one of which claims to know
+    # anything about the content.
+    header_only = page(json_ld=article(modified='2026-10-28T09:49:12+00:00'),
+                       last_modified='Thu, 05 Nov 2026 02:02:02 GMT')
+    result('deploy: a header eight days off the one authored date is silent',
+           of(date_issues(header_only, now=AFTER_DEPLOY),
+              'modified_date_mismatch') == [],
+           str(checks(date_issues(header_only, now=AFTER_DEPLOY))))
+
+    agreeing = page(json_ld=article(modified='2026-10-28T09:49:12+00:00'),
+                    meta={'article:modified_time': '2026-10-28T09:49:12.000Z'},
+                    last_modified='Thu, 05 Nov 2026 02:02:02 GMT')
+    result('deploy: nor can it drag two agreeing authored dates apart',
+           of(date_issues(agreeing, now=AFTER_DEPLOY),
+              'modified_date_mismatch') == [],
+           str(checks(date_issues(agreeing, now=AFTER_DEPLOY))))
+
+    # Must still fire: the two sources that do claim to know when the content
+    # changed are a month apart, and the header's presence is beside the point.
+    real = page(json_ld=article(modified='2026-10-28T09:49:12+00:00'),
+                meta={'article:modified_time': '2026-09-28T09:49:12.000Z'},
+                last_modified='Thu, 29 Oct 2026 02:02:02 GMT')
+    issues = of(date_issues(real, now=AFTER_DEPLOY), 'modified_date_mismatch')
+    result('deploy: two authored dates a month apart are still reported',
+           len(issues) == 1, str(checks(date_issues(real, now=AFTER_DEPLOY))))
+    if issues:
+        issue = issues[0]
+        result('deploy: the count and the spread cover only what was compared',
+               'states 2 different dates' in issue['details']
+               and '30 days' in issue['details'],
+               issue['details'])
+        result('deploy: the header is still shown, and named as not compared',
+               'HTTP Last-Modified=Thu, 29 Oct 2026 02:02:02 GMT' in issue['details']
+               and 'not compared' in issue['details'],
+               issue['details'])
+        result('deploy: the header is still in the evidence for the reader',
+               'http_last_modified=Thu, 29 Oct 2026 02:02:02 GMT'
+               in issue['evidence']['found'],
+               issue['evidence']['found'])
+
+    no_header = page(json_ld=article(modified='2026-10-28T09:49:12+00:00'),
+                     meta={'article:modified_time': '2026-09-28T09:49:12.000Z'})
+    issues = of(date_issues(no_header, now=AFTER_DEPLOY), 'modified_date_mismatch')
+    result('deploy: a page with no header at all still reports its mismatch',
+           len(issues) == 1 and 'not compared' not in issues[0]['details'],
+           str([i['details'] for i in issues]))
+
+    sitemap_off = page(json_ld=article(modified='2026-10-28T09:49:12+00:00'))
+    result('deploy: the sitemap lastmod is still a compared source',
+           len(of(date_issues(sitemap_off, {URL: '2026-06-01T00:00:00+00:00'},
+                              now=AFTER_DEPLOY), 'modified_date_mismatch')) == 1)
+
+    # The tolerance itself is untouched: 24h exactly is not a mismatch, a
+    # minute more is.
+    at = page(json_ld=article(modified='2026-10-28T00:00:00+00:00'),
+              meta={'article:modified_time': '2026-10-29T00:00:00+00:00'})
+    over = page(json_ld=article(modified='2026-10-28T00:00:00+00:00'),
+                meta={'article:modified_time': '2026-10-29T00:01:00+00:00'})
+    result('deploy: exactly 24h apart is still within tolerance',
+           of(date_issues(at, now=AFTER_DEPLOY), 'modified_date_mismatch') == [],
+           str(checks(date_issues(at, now=AFTER_DEPLOY))))
+    result('deploy: a minute over the tolerance is still reported',
+           len(of(date_issues(over, now=AFTER_DEPLOY),
+                  'modified_date_mismatch')) == 1)
+
+
+def test_a_date_only_source_covers_the_day_it_names():
+    # "Oct 28" in the copy and 06:00 on the 29th in the JSON-LD are 30h apart
+    # read as instants, and in agreement read as what they actually say.
+    next_morning = page(json_ld=article(modified='2026-10-29T06:00:00+00:00'),
+                        main_text='Updated on October 28, 2026 by the team.')
+    result('day: a visible date one morning off a timestamp is not a mismatch',
+           of(date_issues(next_morning, now=AFTER_DEPLOY),
+              'modified_date_mismatch') == [],
+           str(checks(date_issues(next_morning, now=AFTER_DEPLOY))))
+
+    same_day = page(json_ld=article(modified='2026-10-28T23:40:00+00:00'),
+                    main_text='Updated on October 28, 2026 by the team.')
+    result('day: a visible date and a late timestamp on that day agree',
+           of(date_issues(same_day, now=AFTER_DEPLOY),
+              'modified_date_mismatch') == [],
+           str(checks(date_issues(same_day, now=AFTER_DEPLOY))))
+
+    timestamped = page(json_ld=article(modified='2026-10-28T09:49:12+00:00'))
+    result('day: a date-only sitemap lastmod covers its day too',
+           of(date_issues(timestamped, {URL: '2026-10-28'}, now=AFTER_DEPLOY),
+              'modified_date_mismatch') == [],
+           str(checks(date_issues(timestamped, {URL: '2026-10-28'},
+                                  now=AFTER_DEPLOY))))
+
+    # Must still fire: the window is one day wide, not a licence.
+    stale_line = page(json_ld=article(modified='2026-10-28T09:00:00+00:00'),
+                      main_text='Updated on October 20, 2026 by the team.')
+    result('day: a visible date eight days off a timestamp is still reported',
+           len(of(date_issues(stale_line, now=AFTER_DEPLOY),
+                  'modified_date_mismatch')) == 1,
+           str(checks(date_issues(stale_line, now=AFTER_DEPLOY))))
+
+    three_days = page(json_ld=article(modified='2026-10-31T09:00:00+00:00'),
+                      main_text='Updated on October 28, 2026 by the team.')
+    result('day: three days past the end of the window is still reported',
+           len(of(date_issues(three_days, now=AFTER_DEPLOY),
+                  'modified_date_mismatch')) == 1,
+           str(checks(date_issues(three_days, now=AFTER_DEPLOY))))
+
+
 def test_stale_content():
     old = page(json_ld=article(published='2019-01-01T00:00:00+00:00',
                                modified='2024-01-01T00:00:00+00:00'))
@@ -496,6 +675,7 @@ def test_a_whole_library_published_in_one_run():
 TESTS = (
     test_dates_that_are_populated_but_meaningless,
     test_a_whole_library_published_in_one_run,
+    test_the_related_url_cap_is_honoured_and_configurable,
     test_parse_date_accepts_every_format_we_meet,
     test_extract_reads_every_source,
     test_a_consistent_page_reports_nothing,
@@ -503,6 +683,8 @@ TESTS = (
     test_faqpage_is_not_an_article,
     test_invalid_formats,
     test_mismatch_tolerance,
+    test_the_deploy_stamp_is_not_an_editorial_claim,
+    test_a_date_only_source_covers_the_day_it_names,
     test_stale_content,
     test_future_dates_and_reversed_pairs,
     test_ids_are_stable_and_distinct,

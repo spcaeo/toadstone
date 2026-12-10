@@ -32,9 +32,10 @@ import re
 from collections import defaultdict
 
 from src.core import http_status
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from src.core import locales, schema_checks
+from src.core import crawl_origin, locales, schema_checks
+from src.core.performance_checks import _performance_checks
 from src.utils.issue_factory import make_issue
 from src.utils.url_params import DEFAULT_TRACKING_PARAMS, strip_tracking_params
 
@@ -50,11 +51,19 @@ DEFAULTS = {
     'page_weight_warn_bytes': 3 * 1024 * 1024,
     'image_weight_warn_bytes': 300 * 1024,
     'above_the_fold_images': 2,
+    # An image is only "above the fold" for lazy-loading purposes when half of
+    # it is on screen and what shows covers at least 1% of the viewport.
+    'min_fold_visible_ratio': 0.5,
+    'min_fold_area_share': 0.01,
     'templated_title_min_pages': 3,
     'max_redirect_hops': 1,
     'tracking_params': DEFAULT_TRACKING_PARAMS,
     'robots_checker': None,     # callable(url) -> True when crawling is allowed
     'sitemap_urls': None,       # set of URLs listed in the site's sitemaps
+    # callable(url) -> True when an issue exclusion pattern covers a link
+    # target: excluding what3words.com must stop the pages linking there
+    # being reported for it, not only the pages on that host (upstream #122)
+    'exclude_target': None,
     'skip_checks': (),
 }
 
@@ -69,7 +78,6 @@ _CAPS = set('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
 _LANGUAGE_RE = re.compile(r'^[a-z]{2,3}(-[A-Za-z]{2,4})?(-[A-Za-z0-9]{2,8})*$')
 _REGION_FIXES = {'UK': 'GB', 'EU': '(no country code)', 'EN': 'GB or US'}
 
-GENERIC_CACHE = ('no-store', 'no-cache', 'max-age=0')
 
 
 def technical_issues(pages, links, base_url, config=None):
@@ -102,6 +110,24 @@ def technical_issues(pages, links, base_url, config=None):
             evidence={'found': str(len(items)), 'related_urls': urls},
             how_to_fix=how_to_fix))
 
+    # A crawl pointed at a staging or local origin fetches the real site's
+    # markup from the wrong host, so every check that compares an absolute URL
+    # in that markup against the URL it came from is answering a question
+    # about the crawl rather than about the site. Say so once instead of
+    # reporting each of them as a fault on every page.
+    origin = crawl_origin.declared_origin(html_pages, base_url)
+    if origin:
+        skipped = crawl_origin.HOST_DEPENDENT_CHECKS - set(cfg['skip_checks'])
+        cfg['skip_checks'] = frozenset(set(cfg['skip_checks'])
+                                       | crawl_origin.HOST_DEPENDENT_CHECKS)
+        if skipped:
+            told = crawl_origin.notice(origin, skipped)
+            issues.append(make_issue(
+                base_url or html_pages[0]['url'], 'crawl_host_not_declared_host',
+                'info', CATEGORY, 'Crawled On A Different Host Than The Site Declares',
+                told['details'], evidence=told['evidence'],
+                how_to_fix=told['how_to_fix']))
+
     by_url = {_key(page['url'], cfg): page for page in pages}
     alternates = locales.build(html_pages)
 
@@ -128,6 +154,7 @@ def technical_issues(pages, links, base_url, config=None):
 
 def _canonical_checks(pages, by_url, base_url, cfg, emit):
     relative, cross_domain, chained, to_redirect, to_noindex = [], [], [], [], []
+    to_error = []
     base_host = _host(base_url)
 
     for page in pages:
@@ -140,7 +167,13 @@ def _canonical_checks(pages, by_url, base_url, cfg, emit):
             relative.append(_item(url, canonical,
                                   f'The canonical is written as "{canonical}", not an absolute URL.',
                                   {'found': canonical, 'expected': 'an absolute https:// URL'}))
-            continue
+            # Still a canonical: resolve it as a browser would and check
+            # where it points. Stopping here hid a relative canonical that
+            # names a 404 or chains on (upstream LibreCrawl resolves them).
+            try:
+                canonical = urljoin(page.get('redirected_to') or url, canonical)
+            except ValueError:
+                continue
 
         canonical_host = _host(canonical)
         if base_host and canonical_host and canonical_host != base_host:
@@ -155,6 +188,12 @@ def _canonical_checks(pages, by_url, base_url, cfg, emit):
             continue
 
         target_canonical = (target.get('canonical_url') or '').strip()
+        if target_canonical and not urlsplit(target_canonical).scheme:
+            try:
+                target_canonical = urljoin(target.get('redirected_to') or target['url'],
+                                           target_canonical)
+            except ValueError:
+                target_canonical = ''
         if target_canonical and _key(target_canonical, cfg) != _key(canonical, cfg):
             chained.append(_item(
                 url, canonical,
@@ -175,6 +214,22 @@ def _canonical_checks(pages, by_url, base_url, cfg, emit):
                 url, canonical, f'The canonical points at {canonical}, which is noindex.',
                 {'found': canonical, 'related_urls': [canonical]}))
 
+        # A canonical naming a page that does not exist concentrates the whole
+        # consolidated set on an error page. Nothing reported this: _redirects
+        # covers 3xx and the noindex test covers a directive, so a 404 target
+        # fell between them.
+        try:
+            target_status = int(target.get('status_code') or 0)
+        except (TypeError, ValueError):
+            target_status = 0
+        if target_status >= 400:
+            to_error.append(_item(
+                url, canonical,
+                f'The canonical points at {canonical}, which returns '
+                f'{target_status}.',
+                {'found': f'{canonical} -> {target_status}', 'expected': '200',
+                 'related_urls': [canonical]}))
+
     emit('canonical_relative', 'warning', 'Relative Canonical URL', relative,
          '{count} pages carry a relative canonical.',
          'Write the canonical as an absolute URL; a relative one is resolved inconsistently.')
@@ -190,6 +245,9 @@ def _canonical_checks(pages, by_url, base_url, cfg, emit):
     emit('canonical_to_noindex', 'error', 'Canonical Points to a Noindex Page', to_noindex,
          '{count} pages canonicalise to a noindex page.',
          'Canonicalise to an indexable page, or drop the noindex from the target.')
+    emit('canonical_to_error', 'error', 'Canonical Points to an Error Page', to_error,
+         '{count} pages canonicalise to a URL that does not return 200.',
+         'Point the canonical at a page that exists, or remove the canonical.')
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +348,8 @@ def _redirect_checks(pages, links, by_url, cfg, emit):
         if not link.get('is_internal') or not link.get('target_url'):
             continue
         target = link['target_url']
+        if cfg['exclude_target'] and cfg['exclude_target'](target):
+            continue
         if _key(target, cfg) in redirecting:
             by_source[link.get('source_url') or ''].append(target)
 
@@ -359,6 +419,8 @@ def _broken_target_checks(links, cfg, emit):
         source = link.get('source_url') or ''
         if not source:
             continue
+        if cfg['exclude_target'] and cfg['exclude_target'](link.get('target_url') or ''):
+            continue
         if http_status.is_broken(status):
             broken[source].append((link.get('target_url') or '', status))
         elif http_status.is_blocked(status):
@@ -408,9 +470,66 @@ def _canonicalises_away(page, cfg):
     return _key(canonical, cfg) != _key(page.get('url'), cfg)
 
 
+def _appears_in_search_result(page, cfg):
+    """True when this page can show up as a search result at all.
+
+    A page carrying noindex, or naming a different URL as its canonical, will
+    not be shown - so a check measuring how it would LOOK when shown has
+    nothing to measure. That is a narrower claim than "this page is fine": the
+    markup is still served to readers, and every reader-facing check still
+    runs on it.
+    """
+    return not _canonicalises_away(page, cfg) and not _is_noindex(page)
+
+
+def _compares_with_other_pages(page, cfg):
+    """True when asking how this page differs from its peers has an answer.
+
+    Two kinds of page are out. One that names a different URL as its canonical
+    has already declared itself the copy. One that carries noindex has taken
+    itself out of the index altogether, so it cannot compete with another page
+    in a search result at all: a site owner who makes 16 list archives
+    `noindex,follow` because they are copies of the blog index has applied the
+    fix, and reporting the copy asks for it twice.
+
+    The callers drop such pages where the page set is assembled, not where the
+    finding is emitted, so they are also not counted toward a template's
+    minimum page count and cannot be named as another page's peer.
+
+    This is not a licence to skip page-local faults: the heading and image
+    checks keep firing on both kinds of page, because that markup is still
+    wrong and the page is still served to readers.
+
+    title_too_wide and description_too_wide were in that list and are not any
+    more. Both measure a title against the width a SEARCH RESULT cuts off, so
+    on a page that has no search result there is nothing to be too wide for.
+    They use `_appears_in_search_result`, which asks the same two questions
+    for that different reason.
+
+    That change is a correction of the rule, not of a measured fault: on crawl
+    142 all 58 of those rows were on fully indexable pages (0 noindex, 0
+    canonicalising elsewhere) and the gate removes none of them. I had reported
+    them as part of the same false-positive family before checking, and they
+    were not.
+    """
+    return _appears_in_search_result(page, cfg)
+
+
+def _redirects_to_crawled_page(page, crawled, cfg):
+    """True when the page redirected to a URL the crawl also fetched.
+
+    Its row carries the target's title and headings, so it read as a
+    duplicate of the very page it forwards to.
+    """
+    target = page.get('redirected_to')
+    return bool(target) and _key(target, cfg) != _key(page['url'], cfg) and _key(target, cfg) in crawled
+
+
 def _duplicate_text_checks(pages, alternates, cfg, emit):
     titles, descriptions, h1s = defaultdict(list), defaultdict(list), defaultdict(list)
-    pages = [page for page in pages if not _canonicalises_away(page, cfg)]
+    crawled = {_key(page['url'], cfg) for page in pages}
+    pages = [page for page in pages if _compares_with_other_pages(page, cfg)
+             and not _redirects_to_crawled_page(page, crawled, cfg)]
     for page in pages:
         if _collapse(page.get('title')):
             titles[_collapse(page.get('title'))].append(page['url'])
@@ -456,8 +575,14 @@ def _templated_title_checks(pages, alternates, cfg, emit):
     identifies the page. These are the ones where it does not - the variable
     part is missing, a bare number, or repeated across pages - so the title is
     a duplicate in everything but the template.
+
+    A page that canonicalises elsewhere, or that is noindex, is skipped for
+    the same reason the duplicate-text checks skip it: this is a judgement
+    about how the page differs from other pages, and a declared duplicate is
+    not meant to while a noindex page is not in the running.
     """
     skeletons = defaultdict(list)
+    pages = [page for page in pages if _compares_with_other_pages(page, cfg)]
     for page in pages:
         title = _collapse(page.get('title'))
         if not title:
@@ -540,9 +665,39 @@ def _decorative_alt_checks(pages, cfg, emit):
          'decoration only.')
 
 
+def _meaningfully_in_fold(image, cfg):
+    """True when enough of the image is on screen for lazy-loading to cost.
+
+    `above_fold` is geometry: it is true the moment one pixel crosses the fold
+    line. That is not the same question as "does lazy-loading this image delay
+    what the reader sees". A row of 72px certification badges sitting 1046px
+    down a 1080px viewport is technically above the fold by 34 pixels and put
+    this check on 320 pages of a real site whose hero was already eager.
+
+    An image counts when half of it is on screen AND what shows takes up a
+    real share of the viewport. Crawls recorded before these measurements
+    existed carry neither field; those keep the old behaviour rather than
+    silently losing the check.
+    """
+    ratio = image.get('fold_visible_ratio')
+    share = image.get('fold_area_share')
+    if ratio is None and share is None:
+        return True
+    try:
+        if ratio is not None and float(ratio) < float(cfg['min_fold_visible_ratio']):
+            return False
+        if share is not None and float(share) < float(cfg['min_fold_area_share']):
+            return False
+    except (TypeError, ValueError):
+        return True
+    return True
+
+
 def _pixel_width_checks(pages, cfg, emit):
     wide_titles, wide_descriptions = [], []
     for page in pages:
+        if not _appears_in_search_result(page, cfg):
+            continue  # nothing to be cut off from
         title = _collapse(page.get('title'))
         if title:
             width = pixel_width(title)
@@ -706,6 +861,8 @@ def _image_checks(pages, cfg, emit):
             if measured_page:
                 if image.get('above_fold') is not True:
                     continue
+                if not _meaningfully_in_fold(image, cfg):
+                    continue
                 top = image.get('top_px')
                 where = f'is {top}px down, inside the first screenful' if top is not None \
                     else 'is inside the first screenful'
@@ -744,6 +901,7 @@ def _image_checks(pages, cfg, emit):
 def _hreflang_checks(pages, by_url, cfg, emit):
     invalid, no_self, no_return = [], [], []
     declared = {}
+    canonicalised = set()
 
     for page in pages:
         entries = locales.hreflang_entries(page)
@@ -751,6 +909,8 @@ def _hreflang_checks(pages, by_url, cfg, emit):
             continue
         url_key = _key(page['url'], cfg)
         declared[url_key] = entries
+        if _canonicalises_away(page, cfg):
+            canonicalised.add(url_key)
 
         codes = {code for code, _ in entries}
         for code, target in entries:
@@ -764,6 +924,15 @@ def _hreflang_checks(pages, by_url, cfg, emit):
                     + (f'; use {hint} instead.' if hint else '.'),
                     {'found': code, 'expected': hint or 'a language[-REGION] code, e.g. en-GB'}))
 
+        # A page that canonicalises elsewhere is a declared duplicate. Its
+        # set is meant to name the canonical URLs rather than this address, so
+        # it neither needs a self-reference nor is owed a return link: the
+        # alternates owe theirs to the canonical, and they give it. Checking
+        # it anyway is what turned 14 correctly canonicalised `?service=`
+        # variants of one contact page into 56 findings.
+        if url_key in canonicalised:
+            continue
+
         if not any(_key(target, cfg) == url_key for _, target in entries):
             no_self.append(_item(
                 page['url'], 'self', 'The hreflang set does not include this page itself.',
@@ -771,6 +940,8 @@ def _hreflang_checks(pages, by_url, cfg, emit):
                  'expected': 'a self-referencing hreflang'}))
 
     for url_key, entries in declared.items():
+        if url_key in canonicalised:
+            continue
         for code, target in entries:
             target_key = _key(target, cfg)
             if target_key == url_key or target_key not in by_url:
@@ -796,50 +967,6 @@ def _hreflang_checks(pages, by_url, cfg, emit):
     emit('hreflang_no_return_link', 'error', 'hreflang Return Link Missing', no_return,
          '{count} hreflang pairs are one-way.',
          'Every hreflang must be mutual: if A names B, B must name A.')
-
-
-# ---------------------------------------------------------------------------
-# performance signals the crawl already measured
-# ---------------------------------------------------------------------------
-
-def _performance_checks(pages, cfg, emit):
-    slow_ttfb, uncacheable, heavy_pages = [], [], []
-
-    for page in pages:
-        ttfb = page.get('ttfb')
-        if isinstance(ttfb, (int, float)) and ttfb >= cfg['ttfb_warn_ms']:
-            severity_note = 'very slow' if ttfb >= cfg['ttfb_error_ms'] else 'slow'
-            slow_ttfb.append(_item(
-                page['url'], str(int(ttfb)),
-                f'The server took {int(ttfb)}ms to send the first byte ({severity_note}).',
-                {'found': f'{int(ttfb)}ms', 'expected': f'under {cfg["ttfb_warn_ms"]}ms'}))
-
-        cache = (page.get('cache_control') or '').lower()
-        if cache and any(token in cache for token in GENERIC_CACHE):
-            uncacheable.append(_item(
-                page['url'], cache[:80],
-                f'This content page is served uncacheable: Cache-Control: {cache}.',
-                {'found': cache[:200], 'expected': 'a positive max-age for content pages'}))
-
-        size = page.get('content_length') or page.get('size')
-        if isinstance(size, int) and size > cfg['page_weight_warn_bytes']:
-            heavy_pages.append(_item(
-                page['url'], str(size),
-                f'The page weighs {size // 1024} KB.',
-                {'found': f'{size // 1024} KB',
-                 'expected': f'under {cfg["page_weight_warn_bytes"] // 1024} KB'}))
-
-    emit('slow_ttfb', 'warning', 'Slow Time to First Byte', slow_ttfb,
-         '{count} pages are slow to send their first byte.',
-         'Cache the response or speed up the server; nothing renders before the first byte.')
-    emit('uncacheable_content', 'info', 'Content Page Cannot Be Cached', uncacheable,
-         '{count} content pages forbid caching.',
-         'Allow caching for pages that do not change per visitor.')
-    emit('page_too_heavy', 'warning', 'Heavy Page', heavy_pages,
-         '{count} pages are heavier than the budget.',
-         'Trim the payload: images, embedded fonts and scripts dominate page weight.')
-
-
 # ---------------------------------------------------------------------------
 # small helpers
 # ---------------------------------------------------------------------------
@@ -880,7 +1007,27 @@ def _is_html(page):
 
 
 def _is_noindex(page):
-    return 'noindex' in (page.get('robots') or '').lower()
+    """True when the page has told search engines not to index it.
+
+    `robots: none` is the trap. It is defined as `noindex, nofollow`, so a
+    page carrying it is as out of the index as one spelling noindex out - but
+    a substring test for "noindex" does not see it, and this helper is what
+    five cross-page checks consult to decide whether a page is in the running.
+    The `noindex` test stays a substring test so nothing that matched before
+    stops matching; `none` is matched as a whole directive, because a
+    substring test would catch "nonetheless" in a stray value.
+
+    `robots` is the meta robots content attribute (src/core/seo_extractor.py),
+    which is a comma-separated directive list, so splitting on commas is the
+    right reading of it.
+    """
+    robots = (page.get('robots') or '').lower()
+    if 'noindex' in robots or 'none' in {d.strip() for d in robots.split(',')}:
+        return True
+    # The same directive sent as an X-Robots-Tag header (filled since the
+    # 2026-12 upstream merge), which may name a crawler: "googlebot: noindex"
+    from src.core.crawl_analysis import noindex_source
+    return noindex_source({'x_robots_tag': page.get('x_robots_tag')}) == 'header'
 
 
 def _redirects(page):

@@ -697,8 +697,10 @@ def test_another_users_crawl_is_refused():
                             ('export_dataset', {'crawl_id': FOREIGN,
                                                 'dataset': 'issues'})):
         is_error, payload = call(srv, tool, arguments)
+        # Refused the way a missing crawl is (upstream #117/#124), so probing
+        # ids cannot tell "not yours" from "does not exist"
         result(f'ownership: {tool} will not read another account\'s crawl',
-               is_error and 'nauthorized' in json.dumps(payload),
+               is_error and 'Crawl not found' in json.dumps(payload),
                str(payload)[:140])
 
 

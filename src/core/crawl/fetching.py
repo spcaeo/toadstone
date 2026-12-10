@@ -11,12 +11,12 @@ Lifted out of crawler.py unchanged to bring that file under the project's
 1,000-line limit.
 """
 
-from src.core import http_status
 from src.core.microdata import extract as _other_structured_data
 import asyncio
 import socket
 import ssl
 import time
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -29,6 +29,12 @@ def _classify_fetch_error():
     """Imported late: crawler.py defines it and imports this module."""
     from src.crawler import classify_fetch_error
     return classify_fetch_error
+
+
+def _header_helpers():
+    """Upstream's header readers, defined in crawler.py (imported late, as above)."""
+    from src.crawler import _apply_header_canonicals, _header_text
+    return _apply_header_canonicals, _header_text
 
 
 
@@ -90,10 +96,25 @@ class FetchingMixin:
         else:
             return self._crawl_url_with_requests(url, depth)
 
-    def _crawl_url_with_requests(self, url, depth):
-        """Crawl a single URL using traditional HTTP requests"""
+    def _crawl_url_with_requests(self, url, depth, paced=True):
+        """Crawl a single URL using traditional HTTP requests.
+
+        ``paced`` is False when the rendering path falls back here: its
+        submit loop has already waited its turn for this URL.
+        """
+        blocked = self._robots_blocked_result(url, depth)
+        if blocked:
+            return blocked
+
+        apply_header_canonicals, header_text = _header_helpers()
         print(f"Starting crawl of {url}")
         retries = self.config.get('retries', 3)
+
+        # Space out page fetches by the configured delay, as the
+        # JavaScript path does in its submit loop. Before this, the plain
+        # path never waited at all: only HEAD checks were paced.
+        if paced and self.config.get('delay', 0) > 0:
+            self.rate_limiter.acquire()
         start_time = time.time()
 
         try:
@@ -136,6 +157,8 @@ class FetchingMixin:
                         raise e
                     time.sleep(1)
 
+            self._archive_requests_response(response)
+
             # Determine if URL is internal
             is_internal = self.link_manager.is_internal(url)
 
@@ -161,6 +184,8 @@ class FetchingMixin:
                 'h2': [],
                 'h3': [],
                 'word_count': 0,
+                'body_text': '',
+                'heading_texts': [],
                 'meta_tags': {},
                 'og_tags': {},
                 'twitter_tags': {},
@@ -222,6 +247,20 @@ class FetchingMixin:
                 ]
                 result['redirected_to'] = final_url
 
+            # Indexing directives can arrive as a header instead of a meta
+            # tag (requests joins repeated headers with ", ")
+            result['x_robots_tag'] = header_text(response.headers.get('X-Robots-Tag', ''))
+
+            # With redirects not followed, keep the hop so chains and loops
+            # can be traced through the crawled rows afterwards. A malformed
+            # Location must not turn a fetched page into an error row.
+            if 300 <= response.status_code < 400 and response.headers.get('Location'):
+                try:
+                    result['redirect_target'] = urljoin(
+                        url, header_text(response.headers['Location']))
+                except ValueError:
+                    result['redirect_target'] = header_text(response.headers['Location'])
+
             # A PDF is read as a document: title, pages, text layer. The
             # report is kept, not the bytes, so a crawl of a documents-heavy
             # site does not hold hundreds of megabytes in memory.
@@ -230,6 +269,9 @@ class FetchingMixin:
             # Only parse HTML content
             if 'text/html' in response.headers.get('content-type', ''):
                 soup = BeautifulSoup(response.content, 'html.parser')
+                # An off-site redirect target is archived, but not its whole asset tree
+                if content_is_internal:
+                    self._archive_page_requisites(soup, final_url)
 
                 # Extract comprehensive data using SEO extractor
                 self.seo_extractor.extract_basic_seo_data(soup, result)
@@ -251,6 +293,7 @@ class FetchingMixin:
                 self.seo_extractor.extract_headings(soup, result)
                 header_checks.extract_page_resources(soup, final_url, result)
                 self._keep_page_html(url, response.text)
+                self._apply_custom_extraction(soup, response.content, result)
 
                 # Collect all links (returns only the ones new to this crawl)
                 new_links = self.link_manager.collect_all_links(soup, url, self.crawl_results,
@@ -258,28 +301,9 @@ class FetchingMixin:
 
                 # Track + batch new links
                 if new_links:
-                    # HEAD-check image URLs for broken image detection
-                    image_links = [l for l in new_links if l.get('placement') == 'image']
-                    if image_links:
-                        self._check_image_statuses(image_links, depth + 1)
-                        self._apply_image_sizes(result)
-                        # 401/403/429 mean the CDN refused *this crawler*, not
-                        # that the image is missing - see src/core/http_status.py
-                        broken = [l for l in image_links
-                                  if http_status.is_broken(l.get('target_status'))
-                                  or http_status.is_no_response(l.get('target_status'))]
-                        blocked = [l for l in image_links
-                                   if http_status.is_blocked(l.get('target_status'))]
-                        if broken:
-                            result['broken_images'] = [
-                                {'url': l['target_url'], 'status': l['target_status']}
-                                for l in broken
-                            ]
-                        if blocked:
-                            result['blocked_images'] = [
-                                {'url': l['target_url'], 'status': l['target_status']}
-                                for l in blocked
-                            ]
+                    # HEAD-check images (broken image detection) and
+                    # uncrawled external links
+                    self._head_check_new_links(new_links, result, depth + 1)
 
                     # (link events were journalled by the link manager)
                     self.user_memory.track_links(new_links)
@@ -289,16 +313,15 @@ class FetchingMixin:
                 # Extract links for further crawling. Gate on where the
                 # content actually lives: a page that redirected off-domain
                 # is external content and shouldn't seed the queue unless
-                # external crawling is enabled
-                should_extract = (
-                    (content_is_internal and depth < self.config['max_depth']) or
-                    (self.config['crawl_external'] and depth < self.config['max_depth'])
-                )
-
-                if should_extract:
+                # external crawling is enabled. List mode never follows.
+                if self._should_follow_links(depth, content_is_internal):
                     self.link_manager.extract_links(soup, url, depth + 1, self._should_crawl_url,
                                                     include_images=self.config.get('crawl_images', False),
                                                     base_url=final_url)
+
+            # Link: <...>; rel="canonical" (any content type, after the HTML
+            # tags so the tag stays first when both are present)
+            apply_header_canonicals(result, response.headers.get('Link', ''))
 
             # Populate linked_from after all link collection is complete
             result['linked_from'] = self.link_manager.get_source_pages(url)
@@ -319,6 +342,10 @@ class FetchingMixin:
 
     async def _crawl_url_with_javascript(self, url, depth):
         """Crawl a single URL using JavaScript rendering"""
+        blocked = self._robots_blocked_result(url, depth)
+        if blocked:
+            return blocked
+
         start_time = time.time()
 
         # Chromium cannot render a PDF, a zip or a font. Sending one there
@@ -330,8 +357,9 @@ class FetchingMixin:
             # _crawl_url_with_requests, not _crawl_url: the latter dispatches
             # straight back here when JavaScript rendering is on, which is an
             # infinite loop rather than a fallback.
+            # paced=False: the submit loop already waited for this URL.
             return await asyncio.get_running_loop().run_in_executor(
-                None, self._crawl_url_with_requests, url, depth)
+                None, lambda: self._crawl_url_with_requests(url, depth, paced=False))
 
         try:
             # Rendered-mode checks (opt-in): they need the live page, so they
@@ -426,6 +454,8 @@ class FetchingMixin:
                 'h2': [],
                 'h3': [],
                 'word_count': 0,
+                'body_text': '',
+                'heading_texts': [],
                 'meta_tags': {},
                 'og_tags': {},
                 'twitter_tags': {},
@@ -458,7 +488,8 @@ class FetchingMixin:
                 'hreflang': [],
                 'schema_org': [],
                 'linked_from': [],
-                'javascript_rendered': True
+                'javascript_rendered': True,
+                'x_robots_tag': _header_helpers()[1](timing.get('x_robots_tag', ''))
             }
 
             # Parse HTML
@@ -483,6 +514,8 @@ class FetchingMixin:
             self.seo_extractor.extract_headings(soup, result)
             header_checks.extract_page_resources(soup, final_url, result)
             self._keep_page_html(url, html_content)
+            self._apply_custom_extraction(soup, html_content, result)
+            _header_helpers()[0](result, timing.get('link_header', ''))
 
             # Collect all links (returns only the ones new to this crawl)
             new_links = self.link_manager.collect_all_links(soup, url, self.crawl_results,
@@ -490,27 +523,8 @@ class FetchingMixin:
 
             # Track + batch new links
             if new_links:
-                # HEAD-check image URLs for broken image detection
-                image_links = [l for l in new_links if l.get('placement') == 'image']
-                if image_links:
-                    self._check_image_statuses(image_links, depth + 1)
-                    self._apply_image_sizes(result)
-                    # Same rule as the HTTP path: refused is not missing.
-                    broken = [l for l in image_links
-                              if http_status.is_broken(l.get('target_status'))
-                              or http_status.is_no_response(l.get('target_status'))]
-                    blocked = [l for l in image_links
-                               if http_status.is_blocked(l.get('target_status'))]
-                    if broken:
-                        result['broken_images'] = [
-                            {'url': l['target_url'], 'status': l['target_status']}
-                            for l in broken
-                        ]
-                    if blocked:
-                        result['blocked_images'] = [
-                            {'url': l['target_url'], 'status': l['target_status']}
-                            for l in blocked
-                        ]
+                # HEAD-check images and uncrawled external links
+                self._head_check_new_links(new_links, result, depth + 1)
 
                 # (link events were journalled by the link manager)
                 self.user_memory.track_links(new_links)
@@ -519,12 +533,7 @@ class FetchingMixin:
 
             # Extract links for further crawling. Gated on
             # where the content lives, as in the HTTP path.
-            should_extract = (
-                (content_is_internal and depth < self.config['max_depth']) or
-                (self.config['crawl_external'] and depth < self.config['max_depth'])
-            )
-
-            if should_extract:
+            if self._should_follow_links(depth, content_is_internal):
                 self.link_manager.extract_links(soup, url, depth + 1, self._should_crawl_url,
                                                 include_images=self.config.get('crawl_images', False),
                                                 base_url=final_url)
@@ -595,35 +604,7 @@ class FetchingMixin:
                         try:
                             result = await task
                             if result:
-                                with self.results_lock:
-                                    self.crawl_results.append(result)
-                                    self.stats['crawled'] += 1
-                                    self.pages_crawled += 1
-                                    self.stats['depth'] = max(self.stats['depth'], result.get('depth', 0))
-                                    print(f"Added URL to results (JS): {result['url']} - Total in results: {len(self.crawl_results)}")
-                                    self.event_log.emit('url', result)
-                                    if self.db_save_enabled:
-                                        self.unsaved_urls.append(result)
-
-                                # Track per-user memory
-                                self.user_memory.track_url(result)
-
-                                # Detect issues
-                                issues_before = len(self.issue_detector.detected_issues)
-                                self.issue_detector.detect_issues(result)
-                                issues_after = len(self.issue_detector.detected_issues)
-
-                                # Track + batch new issues
-                                if issues_after > issues_before:
-                                    new_issues = self.issue_detector.detected_issues[issues_before:issues_after]
-                                    self.event_log.emit_many('issue', new_issues)
-                                    self.user_memory.track_issues(new_issues)
-                                    if self.db_save_enabled:
-                                        self.unsaved_issues.extend(new_issues)
-
-                                if (self.db_save_enabled and
-                                        len(self.unsaved_urls) >= self.batch_save_size):
-                                    self._save_batch_to_db()
+                                self._accept_result(result, ' (JS)')
                         except Exception as e:
                             print(f"Error in async crawl task: {e}")
 
@@ -654,46 +635,7 @@ class FetchingMixin:
                     self.is_running_pagespeed = False
 
         finally:
-            if not self._demo_limit_reached:
-                # Update all linked_from fields before completing
-                self._update_all_linked_from()
-
-                # Run duplication detection on all crawled content
-                if self.issue_detector and self.config.get('enable_duplication_check', True):
-                    print("Running duplication detection...")
-                    duplication_threshold = self.config.get('duplication_threshold', 0.85)
-                    self._detect_duplication_issues(duplication_threshold)
-                    print(f"Duplication detection complete. Total issues: {len(self.issue_detector.get_issues())}")
-
-                if self.issue_detector:
-                    self._detect_tracking_link_issues()
-                    self._audit_sitemaps()
-                    self._detect_freshness_issues()
-                    self._run_amp_checks()
-                    self._run_pdf_checks()
-                    self._run_link_metrics()
-                    self._run_spell_check()
-                    self._run_google_checks()
-                    self._run_agent_analysts()
-                    self._run_technical_checks()
-                    self._run_header_checks()
-                    self._analyse_link_graph()
-                    self._audit_cms()
-                    self._run_consistency_rules()
-
-            # Save final data and set appropriate status
-            if self.db_save_enabled and self.crawl_id:
-                self._save_batch_to_db(force=True)
-                self._detect_content_integrity_issues()
-                self._save_batch_to_db(force=True)
-                from src.crawl_db import set_crawl_status
-                if self._demo_limit_reached:
-                    set_crawl_status(self.crawl_id, 'demo_stopped')
-                else:
-                    set_crawl_status(self.crawl_id, 'completed')
-                self._stamp_first_seen()
-                self._prune_old_crawls()
-                self._notify_webhook()
+            self._finish_crawl()
 
             # Clean up
             await self.js_renderer.cleanup()

@@ -80,9 +80,13 @@ class PersistenceMixin:
 
         try:
             # Get discovered URLs from link manager
+            # Spider mode caps the checkpoint (links rebuild the
+            # rest). A list cannot be rebuilt, so keep all of it.
             discovered_urls = []
             if hasattr(self.link_manager, 'discovered_urls'):
-                discovered_urls = list(self.link_manager.discovered_urls)[:1000]  # Limit to prevent huge checkpoints
+                discovered_urls = list(self.link_manager.discovered_urls)
+                if not self.config.get('list_mode'):
+                    discovered_urls = discovered_urls[:1000]
 
             # Get visited URLs
             visited_urls = []

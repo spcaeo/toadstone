@@ -554,6 +554,43 @@ def test_offenders_above_five_are_grouped():
            str(len(checks_for(five, 'cms_not_crawled'))))
 
 
+def test_the_related_url_cap_is_honoured_and_configurable():
+    """A grouped finding names as many CMS items as it is allowed to.
+
+    The cap was a hard-coded default here and in five sibling modules, settable
+    from none of them. The items it leaves out cannot be recovered afterwards,
+    so the length of this list is the whole of what the user gets.
+
+    Both halves are asserted. The default half matters as much as the raised
+    one: a default that had drifted upward would enlarge every grouped finding
+    and every row written to the issues store on every existing install.
+    """
+    origin = 'https://example.com'
+    items = [{'status': 'publish', 'link': f'{origin}/post-{index}/', 'title': 'Title',
+              'excerpt': 'x', 'content_html': '', 'author_name': EXPECTED_AUTHOR,
+              'seo': {'title': '', 'description': ''}, 'raw_fields': {}}
+             for index in range(120)]
+
+    capped = checks_for(cms_wordpress.compare(items, [], config={'base_url': origin}),
+                        'cms_not_crawled')
+    raised = checks_for(cms_wordpress.compare(
+        items, [], config={'base_url': origin, 'max_related_urls': 500}),
+        'cms_not_crawled')
+
+    checks = {
+        'the default names 50 of the 120': (
+            len(capped) == 1 and len(capped[0]['evidence']['related_urls']) == 50),
+        'a raised cap names all 120': (
+            len(raised) == 1 and len(raised[0]['evidence']['related_urls']) == 120),
+        'the count is 120 either way': (
+            capped and raised
+            and capped[0]['evidence']['found'] == raised[0]['evidence']['found'] == '120'),
+    }
+    failures = [why for why, passed in checks.items() if not passed]
+    result('grouping: the related-url cap is honoured and configurable',
+           not failures, '; '.join(failures))
+
+
 def test_a_broken_endpoint_is_collected_not_raised():
     site = SERVERS['broken']
     report = cms_wordpress.audit_site(session(), site['origin'], [])
@@ -628,6 +665,7 @@ TESTS = (
     test_published_item_never_crawled_is_reported,
     test_a_clean_site_produces_nothing,
     test_offenders_above_five_are_grouped,
+    test_the_related_url_cap_is_honoured_and_configurable,
     test_a_broken_endpoint_is_collected_not_raised,
     test_every_issue_uses_the_issue_factory_shape,
     test_the_connector_never_issues_a_non_get_request,

@@ -3,6 +3,93 @@
 Dated entries, newest first. The day-by-day engineering record — including the
 wrong turns, which this file leaves out — is [BUILD-LOG.md](BUILD-LOG.md).
 
+## 2026-12-09 — v1.1.0 (build 11)
+
+The first numbered release. It brings in LibreCrawl v2.60–v2.72, closes two
+security holes, and removes a long list of false positives found by auditing
+real pre-launch builds. Toadstone now shows its release in the status bar,
+for example `v1.1.0 · build 11 · Dec 9, 2026 9:56 AM EST`.
+
+**Security**
+- **Crawls were readable by people who did not own them.** A guest, or another
+  signed-in user, could read, load, archive, resume and delete any crawl, and a
+  resume revealed a crawl's size (LibreCrawl #117, #124). One access rule now
+  guards every route that takes a crawl id, and a refusal is a plain 404 that
+  reveals nothing. The same gap is closed in Toadstone's own fixer, server-log
+  and schedule routes.
+- **Local mode listened on every network interface.** Local mode turns sign-in
+  off and makes every visitor an admin, so anyone on the same network could
+  run crawls, delete them and change settings. Run outside Docker, local mode
+  now listens on `127.0.0.1` only. Docker is unchanged (`HOST_BINDING` still
+  limits the mapped port), and `BIND_HOST` overrides either way.
+
+**Added**
+- From LibreCrawl v2.60–v2.72: **WARC web archives** of a crawl (setting,
+  download, cleanup), **custom extraction** with CSS or XPath, **n-gram
+  analysis**, **crawl comparison**, **list mode**, indexability, link score
+  and in-sitemap columns, an **Indexability** filter, table column visibility
+  and sorting, optional **Zoho sign-in**, `manage.py`, and a Docker image
+  published on every version tag. List mode, extraction results, n-grams and
+  comparison are in the API and exports; their screens are not ported yet.
+- **Crawl a staging copy without touching the live site.** Three settings,
+  each defaulting to the old behaviour, so nothing changes unless you ask:
+  - *Follow off-site redirects* (Crawler tab). Off confines the crawl to the
+    host it was given; a refused hop is reported as `redirect_left_the_crawl`.
+  - *Check External Link Status*. Off sends nothing to other hosts: external
+    links are still recorded, without a request.
+  - *Trusted CA file* and *Pinned certificate keys* reach an https staging
+    server behind a private CA, for both plain fetches and browser rendering.
+    Verification is never switched off: a different certificate is refused.
+- **Staging-crawl detection.** When nearly every page's canonical names one
+  other host at its own path, the six checks that compare those URLs with the
+  crawl host are replaced by one info finding, `crawl_host_not_declared_host`,
+  instead of thousands of false faults.
+- `canonical_to_error` (a canonical pointing at a 4xx or 5xx page) and
+  `revalidated_every_request` (`no-cache` / `max-age=0`, described as what it
+  is rather than as uncacheable).
+- *Max related URLs* setting: a finding that says "304 pages" can now list all
+  304, not the first 50.
+- The release line, `/api/release`, and `tools/release.py` to stamp a release
+  and check that a running install serves the one on disk.
+
+**Fixed: false positives**
+- `faq_answer_not_visible` on curly quotes, dashes and ellipses.
+- `rendered_hidden_text` on closed `<dialog>` elements, `visibility:hidden`
+  transitions, and a block shown at one breakpoint while its twin is shown at
+  the other. Its snippets were also printed back to front.
+- `image_lazy_above_fold` when a sliver of a small image crossed the fold.
+- `modified_date_mismatch` comparing HTTP `Last-Modified` (when the files were
+  written, or when a CDN cached them) with the page's own dates, and reading a
+  date with no time as midnight. This is the likely cause of the CDN noise in
+  issue #2.
+- `hreflang_missing_self`, `hreflang_no_return_link` and
+  `sitemap_missing_crawled_url` on parameter variants that canonicalise to the
+  clean URL.
+- Duplicate, templated-title, orphan and weak-page checks counting pages that
+  are `noindex` or canonicalised elsewhere. `robots: none` is now read as
+  `noindex`. `rel=prev/next` links are no longer treated as boilerplate.
+- `no_structured_data` and `title_too_short` on pages that cannot appear in
+  search results. `noindex` and `canonical_different` are now info, because
+  the real contradictions keep their own errors.
+- `ambiguous_anchor` counting two language versions of one page as two
+  targets.
+- `text_missing_from_html` decoding entities twice.
+- `uncacheable_content` on `public, max-age=0, must-revalidate`.
+- The accessibility engine could not run on pages with a strict
+  Content-Security-Policy. It now runs with the policy in force.
+
+**Fixed: other**
+- A nested sitemap could be fetched from another host during a crawl scoped to
+  one host.
+- Word count included scripts, styles and page chrome.
+- Relative `Sitemap:` lines in robots.txt.
+- Issue exclusions did not apply to external link targets.
+- Large crawls ran out of memory; end-of-crawl link completion could run for
+  hours; Save Crawl failed on large crawls.
+- The proxy and crawl-delay settings were ignored with JavaScript rendering.
+- Self-hosted accounts stuck unverified without email.
+- The demo page carried two meta descriptions.
+
 ## 2026-10-20 — first public release
 
 **Licence.** Relicensed to the [Elastic License 2.0](LICENSE): source-available,

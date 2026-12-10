@@ -275,6 +275,155 @@ def test_templated_titles():
     result('templated: a title with no template at all is left alone',
            not find(run([page(f'{BASE}/a', title='Just a plain title')]), 'templated_title'))
 
+    # A page that canonicalises elsewhere has declared itself a duplicate, and
+    # this check is a judgement about how a page differs from other pages. On
+    # one real crawl it reported 40 URLs of which 38 canonicalised away: the
+    # ?service= variants of a contact page and the author archives that
+    # correctly point at the blog index.
+    variants = run([page(f'{BASE}/contact-us', title='Contact us | Space-O'),
+                    page(f'{BASE}/contact-us?service=ai', title='Contact us | Space-O',
+                         canonical_url=f'{BASE}/contact-us'),
+                    page(f'{BASE}/contact-us?service=web', title='Contact us | Space-O',
+                         canonical_url=f'{BASE}/contact-us'),
+                    page(f'{BASE}/pricing', title='Pricing | Space-O')])
+    result('templated: a canonicalised query variant is not a templated title',
+           not find(variants, 'templated_title'),
+           str([i['url'] for i in find(variants, 'templated_title')]))
+
+    # The pages that really do collide keep their finding, and it must not
+    # name a declared duplicate as one of the pages sharing the unique part:
+    # there is nothing the reader can do about that one.
+    peers = run([page(f'{BASE}/a', title='Services | Space-O'),
+                 page(f'{BASE}/b', title='Services | Space-O'),
+                 page(f'{BASE}/c', title='Pricing | Space-O'),
+                 page(f'{BASE}/b?service=ai', title='Services | Space-O',
+                      canonical_url=f'{BASE}/b')])
+    cited = [url for i in find(peers, 'templated_title')
+             for url in i['evidence'].get('related_urls', [])]
+    result('templated: the colliding self-canonical pages are still reported',
+           {i['url'] for i in find(peers, 'templated_title')} == {f'{BASE}/a', f'{BASE}/b'},
+           str({i['url'] for i in find(peers, 'templated_title')}))
+    result('templated: a declared duplicate is not cited as a sharing page',
+           f'{BASE}/b?service=ai' not in cited, str(sorted(set(cited))))
+
+    # A page that declares no canonical at all has declared nothing, so it is
+    # judged like any other. A fix that only made this check quiet would have
+    # silenced this too.
+    undeclared = run([page(f'{BASE}/a', title='Services | Space-O', canonical_url=''),
+                      page(f'{BASE}/b', title='Services | Space-O', canonical_url=''),
+                      page(f'{BASE}/c', title='Pricing | Space-O', canonical_url='')])
+    result('templated: pages with no canonical at all are still reported',
+           len(find(undeclared, 'templated_title')) == 2,
+           str(len(find(undeclared, 'templated_title'))))
+
+    # A trailing slash is not another URL; such a page is self-canonical.
+    slashed = run([page(f'{BASE}/a/', title='Services | Space-O', canonical_url=f'{BASE}/a'),
+                   page(f'{BASE}/b/', title='Services | Space-O', canonical_url=f'{BASE}/b/'),
+                   page(f'{BASE}/c/', title='Pricing | Space-O')])
+    result('templated: a trailing-slash-only canonical is still self-canonical',
+           len(find(slashed, 'templated_title')) == 2,
+           str(len(find(slashed, 'templated_title'))))
+
+
+def test_a_noindex_page_is_left_out_of_the_cross_page_checks():
+    """A page that has taken itself out of the index cannot compete with
+    another page in a search result, so it takes no part in a judgement about
+    how a page differs from other pages.
+
+    Reported by a site owner who made 16 list archives `noindex,follow` -
+    deliberately, because the archives are copies of the blog index and that
+    is the fix Google asks for. duplicate_title, duplicate_meta_description,
+    duplicate_h1 and templated_title each rose by exactly 16 in reply.
+    """
+    archive = {'title': 'Blog | Space-O',
+               'meta_description': 'Every post we have published, newest first.',
+               'h1': 'Blog'}
+    families = ('duplicate_title', 'duplicate_meta_description', 'duplicate_h1')
+
+    pair = run([page(f'{BASE}/blog', **archive),
+                page(f'{BASE}/blog/page/2', robots='noindex,follow', **archive)])
+    for check in families:
+        result(f'noindex: {check} is silent when the only peer is noindex',
+               not find(pair, check), str([i['url'] for i in find(pair, check)]))
+
+    # Two indexable pages sharing all three are still reported, both of them.
+    # A fix that only made the checks quiet would pass the assertions above
+    # and fail these.
+    indexable = run([page(f'{BASE}/blog', **archive),
+                     page(f'{BASE}/blog/page/2', **archive)])
+    for check in families:
+        result(f'noindex: {check} still fires between two indexable pages',
+               len(find(indexable, check)) == 2, str(len(find(indexable, check))))
+
+    # A page carrying no robots value at all has declared nothing.
+    silent = run([page(f'{BASE}/blog', robots='', **archive),
+                  page(f'{BASE}/blog/page/2', robots='', **archive)])
+    result('noindex: pages with no robots value at all are still reported',
+           len(find(silent, 'duplicate_title')) == 2,
+           str(len(find(silent, 'duplicate_title'))))
+
+    # The noindex page must not be named as an indexable page's peer either:
+    # there is nothing the reader can do about that one.
+    trio = run([page(f'{BASE}/blog', **archive),
+                page(f'{BASE}/blog/tag/widgets', **archive),
+                page(f'{BASE}/blog/page/2', robots='noindex,follow', **archive)])
+    reported = {i['url'] for i in find(trio, 'duplicate_title')}
+    cited = [url for i in find(trio, 'duplicate_title')
+             for url in i['evidence'].get('related_urls', [])]
+    result('noindex: the two indexable pages are still reported',
+           reported == {f'{BASE}/blog', f'{BASE}/blog/tag/widgets'}, str(reported))
+    result('noindex: a noindex page is never cited as a peer',
+           f'{BASE}/blog/page/2' not in cited, str(sorted(set(cited))))
+
+    # templated_title filters where the page set is assembled, not where the
+    # finding is emitted, so a noindex page does not make up the template's
+    # minimum page count: these two share the unique part, and only the
+    # noindex page establishes the template.
+    short = run([page(f'{BASE}/a', title='Services | Space-O'),
+                 page(f'{BASE}/b', title='Services | Space-O'),
+                 page(f'{BASE}/c', title='Pricing | Space-O', robots='noindex')])
+    result('noindex: a noindex page does not make up a template minimum',
+           not find(short, 'templated_title'),
+           str([i['url'] for i in find(short, 'templated_title')]))
+
+    # A title with no unique part at all bypasses that minimum, which is how
+    # a noindex page was reported on its own before this skip existed.
+    weak = run([page(f'{BASE}/a', title='| Space-O', robots='noindex,follow'),
+                page(f'{BASE}/b', title='Services | Space-O'),
+                page(f'{BASE}/c', title='Pricing | Space-O')])
+    result('noindex: a noindex page with an empty unique part is not reported',
+           not find(weak, 'templated_title'),
+           str([i['url'] for i in find(weak, 'templated_title')]))
+
+    live = run([page(f'{BASE}/a', title='Services | Space-O'),
+                page(f'{BASE}/b', title='Services | Space-O'),
+                page(f'{BASE}/c', title='Pricing | Space-O')])
+    result('noindex: a templated title across indexable pages is still reported',
+           len(find(live, 'templated_title')) == 2,
+           str(len(find(live, 'templated_title'))))
+
+    # The boundary: a noindex page is still crawled and still served to
+    # readers, so a fault in its own markup is still a fault. Two H1s is one
+    # of those - the document outline is wrong for anyone reading it.
+    #
+    # This assertion used to use title_too_wide, which was the wrong example
+    # and is no longer true: a width is measured against the point a SEARCH
+    # RESULT cuts the title off, and a noindex page has no search result. The
+    # reader-facing fault is the boundary; the snippet-shaped one never was.
+    outline = run([page(f'{BASE}/blog/page/2', robots='noindex,follow',
+                        headings=[{'level': 1, 'text': 'One'},
+                                  {'level': 1, 'text': 'Two'}])])
+    result('noindex: a page-local fault still fires on a noindex page',
+           find(outline, 'multiple_h1'), str(checks(outline)))
+
+    # And its opposite, so the gate above cannot be satisfied by silence: the
+    # snippet-shaped check really is quiet on the same page.
+    wide = run([page(f'{BASE}/blog/page/2', robots='noindex,follow',
+                     title='A very long title indeed that goes well past what a search '
+                           'result will ever show the reader on any screen at all')])
+    result('noindex: a snippet-width check does not fire on a noindex page',
+           not find(wide, 'title_too_wide'), str(checks(wide)))
+
 
 def test_empty_alt_on_meaningful_images():
     """alt="" is right for decoration and wrong for content."""
@@ -456,6 +605,75 @@ def test_hreflang_problems():
     result('hreflang: a mutual pair is quiet', not mutual, str(checks(mutual)))
 
 
+def test_a_canonicalised_variant_is_not_an_hreflang_fault():
+    """A URL that canonicalises away is a declared duplicate, not a fault.
+
+    `?service=customization` on one contact page, canonicalising to the clean
+    path and naming the canonical URLs in its hreflang set, is textbook
+    correct: Google's spec says such a page should name the canonicals, should
+    not name itself, and is owed no return link - the alternates owe theirs to
+    the canonical, and they give it. Fourteen URLs like that, 7 services x 2
+    locales, produced 56 findings on a build with nothing wrong: 14 missing
+    self-references and 42 one-way pairs.
+
+    The tests that matter most are the last four. Losing a real finding is the
+    whole risk here, because a page that genuinely omits its self-reference,
+    or an alternate that genuinely never links back, is a real and common
+    fault; a fix that only made the checks quiet would be indistinguishable
+    from deleting them.
+    """
+    canonical_set = [{'hreflang': 'en-CA', 'href': f'{BASE}/contact-us'},
+                     {'hreflang': 'en-US', 'href': f'{BASE}/en-us/contact-us'},
+                     {'hreflang': 'x-default', 'href': f'{BASE}/contact-us'}]
+
+    def site(variant_canonical):
+        """The two canonical locales, plus one query variant of the first."""
+        return [
+            page(f'{BASE}/contact-us', hreflang=canonical_set),
+            page(f'{BASE}/en-us/contact-us', hreflang=canonical_set),
+            page(f'{BASE}/contact-us?service=customization', hreflang=canonical_set,
+                 canonical_url=variant_canonical),
+        ]
+
+    quiet = run(site(f'{BASE}/contact-us'))
+    result('variant: a canonicalised query variant raises nothing at all',
+           not quiet, str([(i['check'], i['url']) for i in quiet]))
+
+    bad_code = run([
+        page(f'{BASE}/contact-us'),
+        page(f'{BASE}/contact-us?service=customization', canonical_url=f'{BASE}/contact-us',
+             hreflang=[{'hreflang': 'UK', 'href': f'{BASE}/uk'}]),
+    ])
+    result('variant: an invalid code on a variant is still invalid',
+           find(bad_code, 'hreflang_invalid_code'), str(checks(bad_code)))
+
+    # ------------------------------------------------- what must still fire
+    self_canonical = run(site(f'{BASE}/contact-us?service=customization'))
+    result('variant: a self-canonical page omitting itself is still reported',
+           [i['url'] for i in find(self_canonical, 'hreflang_missing_self')]
+           == [f'{BASE}/contact-us?service=customization'],
+           str([(i['check'], i['url']) for i in self_canonical]))
+
+    no_canonical = run(site(''))
+    result('variant: with no canonical at all it is still reported',
+           [i['url'] for i in find(no_canonical, 'hreflang_missing_self')]
+           == [f'{BASE}/contact-us?service=customization'],
+           str([(i['check'], i['url']) for i in no_canonical]))
+
+    result('variant: a self-canonical variant is still owed a return link',
+           find(self_canonical, 'hreflang_no_return_link'),
+           str([(i['check'], i['url']) for i in self_canonical]))
+
+    one_way = run([
+        page(f'{BASE}/en', hreflang=[{'hreflang': 'en', 'href': f'{BASE}/en'},
+                                     {'hreflang': 'fr', 'href': f'{BASE}/fr'}]),
+        page(f'{BASE}/fr', hreflang=[{'hreflang': 'fr', 'href': f'{BASE}/fr'}]),
+    ])
+    result('variant: two translated pages, one not linking back, is still an error',
+           [i['url'] for i in find(one_way, 'hreflang_no_return_link')] == [f'{BASE}/en'],
+           str([(i['check'], i['url']) for i in one_way]))
+
+
 def test_performance_signals():
     slow = run([page(f'{BASE}/a', ttfb=2500)])
     result('performance: a slow first byte is reported', find(slow, 'slow_ttfb'),
@@ -513,6 +731,85 @@ def test_junk_input_does_not_raise():
         result('junk: odd pages do not raise', False, f'{type(exc).__name__}: {exc}')
 
 
+def test_robots_none_counts_as_noindex():
+    """`none` is defined as `noindex, nofollow`, and a substring test misses it.
+
+    This is the residual the noindex skip left behind: five cross-page checks
+    consult one helper to decide whether a page is in the running, and a page
+    spelling its exclusion `none` was still being judged against its peers.
+    The opposite matters as much - `none` is matched as a whole directive, so
+    a value like "nonetheless" is not an accidental noindex.
+    """
+    name = test_robots_none_counts_as_noindex.__name__
+    checks = {}
+
+    def duplicates(robots):
+        pages = [page('https://site.test/blog/', title='Blog Archive',
+                      meta_description='The same description on both.', h1='Blog'),
+                 page('https://site.test/archive/', title='Blog Archive',
+                      meta_description='The same description on both.', h1='Blog',
+                      robots=robots)]
+        slugs = {i.get('check') for i in (technical_issues(pages, [], 'https://site.test/') or [])}
+        return sorted(s for s in slugs if s.startswith('duplicate'))
+
+    checks['robots none is out of the duplicate family'] = duplicates('none') == []
+    checks['so is an explicit noindex'] = duplicates('noindex, follow') == []
+    checks['index,follow is still judged'] = duplicates('index, follow') != []
+    checks['"nonetheless" is not a noindex'] = duplicates('nonetheless') != []
+    checks['a directive list ending in noindex still counts'] = duplicates('max-snippet:-1, noindex') == []
+
+    # The widened helper has two other callers, and this is the one that
+    # improves rather than quietens: a canonical pointing at a `none` page
+    # really is pointing at a page that will not be indexed.
+    pages = [page('https://site.test/a/', canonical_url='https://site.test/b/'),
+             page('https://site.test/b/', robots='none')]
+    slugs = {i.get('check') for i in (technical_issues(pages, [], 'https://site.test/') or [])}
+    checks['canonical_to_noindex now sees a none page'] = 'canonical_to_noindex' in slugs
+
+    failures = [why for why, ok in checks.items() if not ok]
+    result(name, not failures, '; '.join(failures))
+
+
+def test_revalidation_is_not_the_same_as_uncacheable():
+    """`max-age=0, must-revalidate` is the recommended way to serve HTML.
+
+    It permits caching and asks for a revalidation first. Treating a bare
+    `max-age=0` as uncacheable reported all 464 pages of a correctly
+    configured nginx - `public, max-age=0, must-revalidate` - as unable to be
+    cached. Only `no-store` forbids caching outright.
+    """
+    name = test_revalidation_is_not_the_same_as_uncacheable.__name__
+
+    def cache_slugs(value):
+        pages = [page('https://site.test/a/', cache_control=value)]
+        slugs = {i.get('check') for i in (technical_issues(pages, [], 'https://site.test/') or [])}
+        return {s for s in slugs if 'cach' in s or 'revalid' in s}
+
+    checks = {
+        'a deliberate revalidation policy is not reported at all':
+            cache_slugs('public, max-age=0, must-revalidate') == set(),
+        'no-store really is uncacheable':
+            cache_slugs('no-store') == {'uncacheable_content'},
+        'a bare max-age=0 is a revalidation note, not an uncacheable verdict':
+            cache_slugs('max-age=0') == {'revalidated_every_request'},
+        'and so is a bare no-cache':
+            cache_slugs('no-cache') == {'revalidated_every_request'},
+        'an ordinary positive max-age is silent':
+            cache_slugs('public, max-age=600') == set(),
+        's-maxage counts as saying the policy is deliberate':
+            cache_slugs('max-age=0, s-maxage=60') == set(),
+    }
+    failures = [why for why, ok in checks.items() if not ok]
+    detail = '; '.join(failures)
+    if failures:
+        detail += ' | ' + ', '.join(
+            f'{value!r}->{sorted(cache_slugs(value))}'
+            for value in ('public, max-age=0, must-revalidate', 'no-store',
+                          'max-age=0', 'no-cache', 'public, max-age=600',
+                          'max-age=0, s-maxage=60'))
+    result(name, not failures, detail)
+
+
 TESTS = (
     test_a_healthy_site_reports_nothing,
     test_canonical_problems,
@@ -522,12 +819,16 @@ TESTS = (
     test_broken_links_are_reported_against_the_linking_page,
     test_duplicates_across_pages,
     test_templated_titles,
+    test_a_noindex_page_is_left_out_of_the_cross_page_checks,
+    test_robots_none_counts_as_noindex,
+    test_revalidation_is_not_the_same_as_uncacheable,
     test_empty_alt_on_meaningful_images,
     test_pixel_widths,
     test_heading_problems,
     test_image_problems,
     test_lazy_image_uses_measured_geometry,
     test_hreflang_problems,
+    test_a_canonicalised_variant_is_not_an_hreflang_fault,
     test_performance_signals,
     test_grouping_above_the_threshold,
     test_ids_are_stable_and_specific,

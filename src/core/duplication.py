@@ -28,6 +28,12 @@ Locale versions of one page are not duplicates of each other either: pages
 that declare each other as hreflang alternates (see src/core/locales.py) are
 one page in several languages or regions, and only a duplicate outside that
 group is reported.
+
+A page that names a different URL as its canonical has already declared itself
+the copy, so it is left out of the pass altogether: it is neither reported nor
+offered as another page's duplicate. A noindex page is left out for the same
+reason - it cannot appear in a search result, so it cannot compete with
+another page there.
 """
 import math
 import re
@@ -97,6 +103,45 @@ def _same_page_different_query(page_a, page_b):
     if url_a == url_b:
         return False
     return url_a.split('?', 1)[0] == url_b.split('?', 1)[0]
+
+
+def _canonicalises_away(page):
+    """True when the page names a different URL as the canonical one.
+
+    Such a page has already told search engines it is not the version to
+    index, so reporting it asks for a fix that is already in place - and
+    naming it as some other page's duplicate is no more actionable, because
+    the pair cannot be resolved from that side either. On a 464-page crawl
+    this was 38 of 80 rows directly and 16 more that cited nothing else.
+
+    Both values are alias keys (`IssueDetector._alias_key`), so tracking
+    parameters, the fragment and a trailing-slash-only difference are already
+    normalised away; the `rstrip` keeps the trailing-slash case right for a
+    detector built without an alias key, which compares raw URLs.
+    """
+    canonical = page['canonical']
+    return bool(canonical) and canonical.rstrip('/') != page['key'].rstrip('/')
+
+
+def _is_noindex(page):
+    """True when the page has taken itself out of the index.
+
+    A page that cannot appear in a search result cannot compete with another
+    page there, so there is nothing to act on: a site owner who makes 16 list
+    archives `noindex,follow` because they are copies of the blog index has
+    already applied the fix Google asks for. Those 16 pages put 28 rows into
+    this check, every one of them involving a noindex page and none of them
+    between two indexable pages.
+
+    Reimplemented rather than imported from `technical_checks`, as
+    `sitemap_audit` also does: it is one substring test over a field this
+    pass's own reduced page dict carries, and importing it would be the only
+    dependency between the two modules. Being a substring test, it does not
+    match `robots: none`, which also implies noindex - the same gap the other
+    two copies have.
+    """
+    robots = (page['robots'] or '').lower()
+    return 'noindex' in robots or 'none' in {d.strip() for d in robots.split(',')}
 
 
 class DuplicationDetector:
@@ -170,11 +215,20 @@ class DuplicationDetector:
     def _candidates(self, all_results):
         """Pages eligible for duplicate detection, with their fingerprints."""
         pages = []
+        crawled = {self._alias_key(r.get('url', '')) for r in all_results or ()
+                   if isinstance(r, dict)}
         for result in all_results or ():
             if not isinstance(result, dict):
                 continue
             url = result.get('url', '')
             if not url or self._should_exclude(url):
+                continue
+            # A URL that redirected to a page the crawl also fetched is that
+            # page under another address, not a copy of it. Its row carries the
+            # target's content, so it read as a duplicate of the target (found
+            # by upstream LibreCrawl's site-wide analysis fixture, 2026-12).
+            target = self._alias_key(result.get('redirected_to') or '')
+            if target and target != self._alias_key(url) and target in crawled:
                 continue
             status = result.get('status_code')
             if status is not None and status != 200:
@@ -183,6 +237,8 @@ class DuplicationDetector:
             if content_type and 'html' not in content_type:
                 continue
             page = self.page(result)
+            if _canonicalises_away(page) or _is_noindex(page):
+                continue
             if not page['has_text'] and not page['title'] and not page['desc']:
                 continue
             pages.append(page)
@@ -204,6 +260,7 @@ class DuplicationDetector:
             'url': url,
             'key': self._alias_key(url),
             'canonical': self._alias_key(result.get('canonical_url', '')),
+            'robots': result.get('robots') or '',
             'text': text,
             'has_text': has_text,
             'text_hash': (result.get('main_text_hash') or text_hash(text)) if has_text else '',

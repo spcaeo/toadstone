@@ -46,6 +46,58 @@ BOILERPLATE
     linked. Inbound counts used by `orphan_page` and `weak_page` therefore
     ignore boilerplate. An edge is "content" when it is not boilerplate.
 
+    A `rel="prev"` or `rel="next"` link is the exception, wherever it sits.
+    The rule above is about links that REPEAT, and `in_nav` is only a proxy
+    for that - a proxy which is simply wrong for a pager. The rel=next
+    pointing at /blog/page/7/ exists on page 6 and nowhere else, so at most
+    two such edges can ever point at one page and they cannot inflate a
+    score the way a menu does. The numbered links beside them in the same
+    <nav> carry no rel and stay boilerplate, because a pager listing every
+    page number does repeat across a list. 66 weak_page rows on one crawl
+    were /blog/page/N/ reached only this way.
+
+    The promotion is about REACH, not about editorial copy. A pagination
+    edge counts toward `inbound_content` and walks in the content
+    breadth-first search, but `edge['pagination']` keeps it out of the
+    anchor checks and `one_way_pair`, exactly as boilerplate did: "Next" is
+    the CMS's word for a link, not a phrase someone chose to describe the
+    target, and grouping it with editorial anchors would report every pager
+    on the site as an ambiguous anchor.
+
+INDEXABILITY
+    A node keeps the page's own index directives: `canonical_key` (the
+    canonical resolved against the page URL and reduced to a node_key, or
+    '' when the page declares none) and `noindex`. A page is `indexable`
+    when it is not noindex and names no canonical but itself.
+
+    `orphan_page` and `weak_page` are skipped for a page that is not
+    indexable. Both ask the site to spend internal links making a page earn
+    its place in the index - weak_page's advice says so in as many words -
+    and a page that canonicalises elsewhere or says noindex has left the
+    index deliberately. Six weak_page rows on one crawl were `?service=`
+    URLs correctly canonicalised to /contact-us/.
+
+    `sitemap_only_page` is NOT skipped. It reports a contradiction rather
+    than a shortage of link equity: nothing on the site links to a URL the
+    crawl found anyway, and its fix - link to it, or drop it from the
+    sitemap - is still right for a de-indexed page a sitemap lists. Keeping
+    it also means a canonical tag, which may itself be the mistake, can
+    never hide a wholly unlinked page from the report. The ladder is
+    unaffected either way: a page with no inbound link at all only ever
+    reached the first rung, so the skip cannot move a page down onto a rung
+    it was not already on.
+
+    Anchor target identity resolves through the canonical too, because
+    ambiguity is about which PAGE a phrase points at and the canonical is
+    what says which page that is. Several `?service=` URLs that all
+    canonicalise to /contact-us/ are one target, so a call to action
+    pointing at them is not ambiguous. An hreflang alternate group is also
+    one logical page, and takes precedence over the canonical - and is
+    itself read through the canonical, so a page that canonicalises into a
+    locale set belongs to that set. See `_page_group`: that last hop is
+    what the pages a multilingual site leaves out of its hreflang - its
+    archives and its parameterised copies - depend on entirely.
+
 CLUSTERS
     A cluster is a URL pattern, so a site owner can analyse
     /healthcare-app-development/* as a section. `cluster_patterns` accepts:
@@ -75,7 +127,18 @@ LOCALES
     Pages that declare each other as hreflang alternates are one logical
     page: an anchor whose targets are all versions of one page is not
     ambiguous, and linking to your own translation with your keyword is not
-    cannibalising. A locale home (/ca/, /ca/fr/) reached through navigation
+    cannibalising. The link reading "view the US site" is the same fact seen
+    from the other end - one text whose target is the source page's own
+    alternate, a locale switcher doing its job - so such an edge is left out
+    of the ambiguity grouping however many pages carry it. "Its own
+    alternate" is judged through the canonical at both ends, because the
+    pages that carry no hreflang are the ones that canonicalise: without
+    that hop the switcher on 26 author-archive pages came back as one
+    phrase with 22 meanings. Two pages with no hreflang anywhere and a
+    canonical of their own stay two pages, because nothing in the markup
+    says otherwise and guessing from the URL is not the tool's business.
+    A locale home
+    (/ca/, /ca/fr/) reached through navigation
     is treated like the homepage by the orphan and weak-page checks - the
     country switcher in the header is how a visitor is meant to get there.
 
@@ -106,7 +169,7 @@ COMPLEXITY
 import re
 from collections import defaultdict, deque
 from fnmatch import fnmatchcase
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from src.core import locales
 from src.core.link_graph_export import (  # noqa: F401 - part of this module's API
@@ -169,6 +232,10 @@ _BRAND_SPLIT_RE = re.compile(r'\s[|–—·»-]\s')
 _WORD_SPLIT_RE = re.compile(r'[^a-z0-9]+')
 
 _TRAILING_PUNCT_RE = re.compile(r'^[\s»→>\-–—]+|[\s»→>.!…]+$')
+
+# rel tokens marking the one link in a pager that does not repeat. 'previous'
+# is HTML's legacy spelling of 'prev' and the same relation.
+_PAGINATION_RELS = frozenset(['prev', 'previous', 'next'])
 
 
 # ---------------------------------------------------------------------------
@@ -355,8 +422,42 @@ def _is_html_page(page):
     return not content_type or 'html' in content_type
 
 
+def _is_pagination(edge):
+    """True for a rel=prev / rel=next edge: the one link in a pager that
+    does not repeat. `rel` holds space-separated tokens, so this matches
+    tokens - 'relation' and 'nexted' are not pagination. O(len(rel))."""
+    return bool(_PAGINATION_RELS.intersection(
+        (edge.get('rel') or '').lower().split()))
+
+
 def _is_boilerplate(edge):
+    if _is_pagination(edge):
+        return False
     return edge['placement'] in ('navigation', 'footer') or edge['in_nav']
+
+
+def _canonical_key(page):
+    """The page's canonical as a node_key, or '' when it declares none.
+
+    `canonical_url` is the href as authored, so a relative one is resolved
+    against the page URL first: '/contact-us/' on /contact-us/ names that
+    same page and must not read as canonicalising away. Both sides then go
+    through this module's own `node_key`, so tracking parameters, the
+    scheme, 'www.' and a trailing slash are already normalised away - the
+    same judgement technical_checks._canonicalises_away makes with its own
+    `_key`. O(len(url)).
+    """
+    canonical = (page.get('canonical_url') or '').strip()
+    if not canonical:
+        return ''
+    url = (page.get('url') or '').strip()
+    return node_key(urljoin(url, canonical) if url else canonical)
+
+
+def _is_noindex(page):
+    """True when the page's robots meta says noindex, as
+    technical_checks._is_noindex reads it."""
+    return 'noindex' in (page.get('robots') or '').lower()
 
 
 def build_graph(pages, links, base_url, cluster_patterns=None):
@@ -371,12 +472,13 @@ def build_graph(pages, links, base_url, cluster_patterns=None):
     Returns a dict:
         base_url, home_key
         nodes      {key: node}, each node carrying url, title, h1,
-                   status_code, cluster, keyword, inbound/outbound counts
-                   (over distinct pages), inbound_content, click_depth and
+                   status_code, cluster, keyword, canonical_key, noindex,
+                   indexable, inbound/outbound counts (over distinct
+                   pages), inbound_content, click_depth and
                    depth_without_nav (None until click_depth() runs)
         edges      [edge, ...] with source/target keys and urls, anchor,
-                   nofollow, in_nav, in_main, in_heading, placement,
-                   boilerplate, content
+                   nofollow, in_nav, in_main, in_heading, placement, rel,
+                   pagination, boilerplate, content
         inbound    {key: [edge index, ...]}
         outbound   {key: [edge index, ...]}
         clusters   {cluster name: [key, ...]}
@@ -400,6 +502,8 @@ def build_graph(pages, links, base_url, cluster_patterns=None):
         key = node_key(url)
         if not key or key in nodes:
             continue
+        canonical_key = _canonical_key(page)
+        noindex = _is_noindex(page)
         nodes[key] = {
             'key': key,
             'url': url,
@@ -412,6 +516,9 @@ def build_graph(pages, links, base_url, cluster_patterns=None):
             'cluster': _cluster_of(url, compiled, alternates),
             'alternate_group': alternates.group_of(url),
             'locale_home': alternates.is_locale_home(url),
+            'canonical_key': canonical_key,
+            'noindex': noindex,
+            'indexable': not noindex and canonical_key in ('', key),
             'keyword': main_keyword(page),
             'inbound': 0,
             'outbound': 0,
@@ -450,6 +557,7 @@ def build_graph(pages, links, base_url, cluster_patterns=None):
             'placement': placement,
             'rel': link.get('rel') or '',
         }
+        edge['pagination'] = _is_pagination(edge)
         edge['boilerplate'] = _is_boilerplate(edge)
         edge['content'] = not edge['boilerplate']
 
@@ -628,10 +736,59 @@ def _eligible(node):
     return status is None or status == 200
 
 
+def _page_group(nodes, node):
+    """The hreflang alternate group this node belongs to, or None.
+
+    Its own group if it declares one, and otherwise its canonical's: a page
+    that canonicalises elsewhere is a view of the page it names, so it
+    belongs to whatever set that page belongs to. An author archive carries
+    no hreflang of its own and canonicalises to its locale's blog listing,
+    and the two locales' listings are alternates - which makes the two
+    archives two views of one page, exactly as the listings are.
+
+    One hop only, deliberately: a canonical whose target itself
+    canonicalises elsewhere is a chain, which canonical_chain reports as an
+    error rather than something to follow quietly. O(1).
+    """
+    group = node.get('alternate_group')
+    if group:
+        return group
+    target = nodes.get(node.get('canonical_key') or '')
+    return target.get('alternate_group') if target is not None else None
+
+
 def _same_page(nodes, key_a, key_b):
-    """True when two nodes are hreflang alternates of each other."""
-    group = nodes[key_a].get('alternate_group')
-    return group is not None and group == nodes[key_b].get('alternate_group')
+    """True when two nodes are two views of one logical page.
+
+    Through the canonical, because the switcher exemption that uses this
+    read the raw hreflang only, and the pages a multilingual site leaves
+    out of its hreflang set are exactly the ones that canonicalise
+    somewhere - archives and parameterised copies. On crawl 142 the locale
+    switcher on 26 such pages came back as one phrase with 22 meanings,
+    which is the false positive the exemption exists to prevent, surviving
+    on every page the hreflang set omitted.
+    """
+    group = _page_group(nodes, nodes[key_a])
+    return group is not None and group == _page_group(nodes, nodes[key_b])
+
+
+def _anchor_identity(nodes, node):
+    """Which page a link target really is, for the ambiguity grouping.
+
+    The alternate group first - several locales of one page are one page -
+    then the canonical, which is the page a canonicalised URL stands in
+    for, then the node's own key.
+
+    The group is read through the canonical for the reason `_page_group`
+    gives, and that matters here as more than tidiness: stopping at the
+    canonical's own key reported an anchor naming each locale's own copy of
+    one page as ambiguous. /contact-us/?service=x and
+    /en-us/contact-us/?service=x canonicalise to their own locale's contact
+    page, those two are alternates, and neither rung on its own reaches the
+    shape - the ?service= URLs are in no group, and their canonicals are
+    two different pages. O(1).
+    """
+    return _page_group(nodes, node) or node.get('canonical_key') or node['key']
 
 
 def _check_parent_links(graph, cfg):
@@ -693,7 +850,9 @@ def _check_anchors(graph, cfg):
         anchor = normalise_anchor(edge['anchor_text'])
         generic_anchor = is_generic_anchor(edge['anchor_text'])
 
-        if edge['content']:
+        # A pagination edge reaches a page but is not editorial copy: see
+        # BOILERPLATE in the module docstring.
+        if edge['content'] and not edge['pagination']:
             if generic_anchor:
                 signature = (edge['source'], anchor, edge['target'])
                 if signature not in generic_seen:
@@ -709,7 +868,10 @@ def _check_anchors(graph, cfg):
                                      'related_urls': [edge['target_url']]},
                     })
             else:
-                anchor_targets[anchor].add(edge['target'])
+                # "View the US site" pointing at this page's own alternate
+                # is a locale switcher, not one phrase with two meanings.
+                if not _same_page(nodes, edge['source'], edge['target']):
+                    anchor_targets[anchor].add(edge['target'])
                 target_anchors[edge['target']].add(anchor)
 
             keyword = nodes[edge['source']]['keyword']
@@ -735,8 +897,9 @@ def _check_anchors(graph, cfg):
     for anchor, targets in anchor_targets.items():
         if len(targets) < 2:
             continue
-        # Versions of one page in several locales are one target.
-        if len({nodes[key]['alternate_group'] or key for key in targets}) < 2:
+        # Locales of one page are one target, and so are URLs that
+        # canonicalise to the same page.
+        if len({_anchor_identity(nodes, nodes[key]) for key in targets}) < 2:
             continue
         urls = sorted(nodes[key]['url'] for key in targets)
         ambiguous.append({
@@ -808,7 +971,7 @@ def _check_one_way(graph, cfg):
 
     for edge in graph['edges']:
         source, target = edge['source'], edge['target']
-        if source == target or not edge['content']:
+        if source == target or not edge['content'] or edge['pagination']:
             continue
         if cfg['one_way_same_cluster_only'] and \
                 nodes[source]['cluster'] != nodes[target]['cluster']:
@@ -847,7 +1010,9 @@ def analyse(graph, config=None):
 
     A page is reported by at most one of sitemap_only_page / orphan_page /
     weak_page: they are a ladder, not three opinions of the same fact. A
-    locale home with any inbound link is on none of its rungs.
+    locale home with any inbound link is on none of its rungs, and a page
+    that is not `indexable` is on neither of the lower two - see
+    INDEXABILITY in the module docstring.
 
     `config` overrides any key of DEFAULTS, including `skip_checks`, a list
     of slugs to leave out. Click depths are computed here when the graph has
@@ -879,6 +1044,10 @@ def analyse(graph, config=None):
                            'through the sitemap or the seed list only.',
                 'evidence': {'found': '0 internal links', 'expected': '1 or more'},
             })
+        elif not node['indexable']:
+            # A page that canonicalises elsewhere or says noindex has left
+            # the index on purpose; it has no place left to earn.
+            continue
         elif node['inbound_content'] == 0:
             orphans.append({
                 'url': node['url'],

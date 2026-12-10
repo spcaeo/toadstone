@@ -405,15 +405,18 @@ of shared memory, and the crawl fails in ways that look like network problems.
 ```bash
 git clone https://github.com/spcaeo/toadstone
 cd toadstone
-pip install -r requirements.txt
-playwright install chromium
+python3 -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m pip install -r requirements.txt
+python -m playwright install chromium
 python main.py --local --port 5057
 ```
 
-> **On a Mac, pass `--port`.** macOS gives port 5000 to AirPlay Receiver, which
-> answers every request with `403 AirTunes`. Everything looks like it started
-> and nothing works. Either pass another port or turn off
-> *System Settings → General → AirDrop & Handoff → AirPlay Receiver*.
+The virtual environment is not ceremony: Homebrew's Python and recent Linux
+distributions refuse a system-wide `pip install`.
+
+> **On a Mac the default port is 5001, not 5000.** macOS gives 5000 to AirPlay
+> Receiver, which answers every request with `403 AirTunes`: everything looks
+> like it started and nothing works. `--port` (or `PORT` in `.env`) still wins.
 
 ### One command, no UI (for CI)
 
@@ -495,6 +498,62 @@ is stable.
 
 A crawl can POST its summary when it finishes, and the scheduler runs standing
 crawls without anyone opening the UI.
+
+### Checking a list instead of a site
+
+Send `"mode": "list"` and the URLs, and the crawl fetches exactly those and
+follows nothing (up to 100,000):
+
+```bash
+curl -X POST localhost:5000/api/start_crawl -H 'Content-Type: application/json' \
+  -d '{"mode": "list", "urls": ["https://example.com/", "https://example.com/pricing"]}'
+```
+
+robots.txt is still honoured. The sitemap and CMS audits are skipped, because a
+list is not a site.
+
+---
+
+## Also in the box
+
+These came from upstream LibreCrawl and work the same way here.
+
+- **Indexability and link score.** When a crawl finishes, every row gets an
+  indexability verdict and the reason for it, its unique inlinks and outlinks,
+  a link score, and whether a sitemap lists it. The rail filters on
+  Indexable / Non-Indexable; the export has a column for each.
+- **Custom extraction.** Settings → Extraction takes up to 30 CSS or XPath
+  rules (prices, SKUs, authors, publish dates). Each one becomes a column in
+  the export. Extra and admin accounts only.
+- **N-grams.** `GET /api/ngrams?n=2` counts phrases across body text, headings,
+  titles and inlink anchor text; the export has an N-Grams file.
+- **A web archive of the crawl.** Tick *Save pages as a web archive (WARC)*
+  in Settings → Crawler. Each page is saved with its CSS, scripts, images and
+  fonts; download it from the crawl history and open it in
+  [ReplayWeb.page](https://replayweb.page). It costs disk and time, every file
+  is fetched under the same delay, proxy and robots rules, and it is offered to
+  the same accounts as JavaScript rendering. Archives live in `data/archives/`
+  and go when the crawl is deleted.
+- **Issue exclusions that read like what you mean.** A pattern can be a path
+  (`/admin/*`), a query parameter (`?s=*`) or a domain (`example.com`, which
+  covers its subdomains). An excluded URL raises no issues, and links to it are
+  not reported as broken.
+
+### Accounts
+
+Without email (SMTP) configured, **the first account registered becomes the
+admin** and can sign in at once; later accounts wait for approval. There is no
+admin page yet, so approval is a command:
+
+```bash
+python manage.py users                      # accounts, verified status, tier
+python manage.py approve <username>         # let one sign in (tier "user")
+python manage.py set-tier <username> admin  # guest, user, extra or admin
+```
+
+A **Login with Zoho** button appears when `ZOHO_OAUTH_ENABLED=true` and the
+client id, secret and redirect URI (`https://your-host/auth/zoho/callback`)
+are set; `.env.example` lists the optional domain and sign-up limits.
 
 ---
 

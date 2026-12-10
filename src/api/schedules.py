@@ -27,9 +27,12 @@ def create_blueprint(login_required, runner=None, get_scheduler=None):
     api = Blueprint('schedules', __name__)
 
     def _owned(job):
-        """A job is visible when it is yours, or when nobody owns it."""
-        user_id = session.get('user_id')
-        return not user_id or job.get('user_id') in (None, user_id)
+        """A job is visible when it is yours, or when nobody owns it.
+
+        A guest has no user id; it sees only the jobs nobody owns, not every
+        job on the install (the gap upstream fixed for crawls in #117).
+        """
+        return job.get('user_id') in (None, session.get('user_id'))
 
     def _public(job):
         out = dict(job)

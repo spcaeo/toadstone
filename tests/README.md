@@ -4,7 +4,7 @@ No test framework, no runner, no extra dependencies. Every suite is a plain
 script that prints PASS or FAIL per behaviour and exits non-zero if anything
 failed.
 
-**35 suites.** Two of them drive a real browser against a running
+**44 suites.** Two of them drive a real browser against a running
 app; the rest need nothing but this repository.
 
 ```bash
@@ -39,6 +39,7 @@ python tools/coverage_sweep.py        # 180 distinct checks fired, last run
 | `agent_tests.py` | The optional LLM analysts: the word floor, the stub runner, and what happens when the model cannot be reached |
 | `amp_tests.py` | AMP validity, and the checks that only mean anything beside the canonical page |
 | `api_tests.py` | The reporting API: filters, formats, diffs, accepting issues |
+| `bind_host_tests.py` | Which address the server listens on: local mode outside Docker stays on 127.0.0.1, `BIND_HOST` overrides |
 | `bridge_tests.py` | The Claude bridge: who may ask, what it will run, and what it refuses |
 | `cms_tests.py` | The read-only WordPress connector |
 | `coverage_gap_tests.py` | Signing in to the crawled site, microdata and RDFa, PDFs as documents |
@@ -48,6 +49,7 @@ python tools/coverage_sweep.py        # 180 distinct checks fired, last run
 | `detector_tests.py` | The issue detector: every fetch error has a label, enforced by reading the source |
 | `duplicate_tests.py` | Duplicate detection on main text, aliases, shared passages |
 | `export_tests.py` | Exports: twelve datasets, three formats, and the field selection |
+| `external_check_tests.py` | Switching off the HEAD checks on external links, so a staging crawl sends nothing to the live site |
 | `false_positive_tests.py` | The false positives found by crawling ten real SEO sites: bot walls read as broken links, commas in URLs, tracking pixels, an unreadable robots.txt |
 | `fixture_tests.py` | The crawler end to end against local fixture sites |
 | `google_connect_tests.py` | Connecting a Google account: signed state, token exchange, the encrypted store |
@@ -63,6 +65,8 @@ python tools/coverage_sweep.py        # 180 distinct checks fired, last run
 | `pagespeed_tests.py` | PageSpeed and CrUX, including the finding when the API could not be reached |
 | `palette_tests.py` | **Needs a running server.** The command palette, and that every settings panel is reachable |
 | `persistence_tests.py` | Saving and loading crawls, and what survives a restart |
+| `release_scrub_tests.py` | The public-release scrub: private names rewritten, LAN addresses, home paths and key shapes refused |
+| `release_tests.py` | The release line: its shape, EST/EDT, the build number only rising, and a served release checked against the one on disk |
 | `rendered_tests.py` | Browser-only checks (needs Playwright) |
 | `router_tests.py` | **Needs a running server.** URL routing in the browser |
 | `rules_tests.py` | The user-defined consistency rules engine |
@@ -88,7 +92,7 @@ python tests/fixture_tests.py
 ```
 
 Prints a PASS/FAIL line per behaviour and exits non-zero if any fail. If ports
-8911-8921 are taken locally, set `FIXTURE_BASE_PORT` to move the range.
+8911-8965 are taken locally, set `FIXTURE_BASE_PORT` to move the range.
 
 Each test pins a bug that reached production once:
 
@@ -102,6 +106,14 @@ Each test pins a bug that reached production once:
 | `test_duplicate_detection_is_linear` | A site of templated pages holds the crawl in "finishing up" for minutes and produces two duplicate issues per matching pair (700k rows for 1,000 pages), locking the database while they save |
 | `test_export_formats_apply_to_every_data_type` | The format chosen in Settings is ignored for links/issues exports, or Excel silently produces CSV |
 | `test_allow_cookies_off_ignores_set_cookie` | "Allow cookies" off still keeps cookies, so a locale cookie from one page changes how later pages render (false canonical/duplicate issues on multilingual sites) |
+| `test_crawl_delay_is_honoured` | The crawl delay setting is ignored with JavaScript rendering off, so sites get hit as fast as concurrency allows |
+| `test_list_mode_fetches_only_the_list` | List mode follows links, probes sitemaps, drops a listed URL, fetches a robots.txt-disallowed URL, or misses URLs on a second site |
+| `test_custom_extraction` | CSS/XPath extractors return wrong values, break on pages without matches, lose their per-extractor export columns, or save with an invalid selector |
+| `test_site_wide_analysis` | Indexability ignores X-Robots-Tag; duplicate title/meta/H1, redirect chains and loops, broken-link sources, canonical chains, inlinks, Link Score or the sitemap/orphan audit go wrong; analysis patches reach the UI before their rows |
+| `test_crawl_analysis_scales_linearly` | The end-of-crawl analysis turns quadratic on templated sites and holds a large crawl in "finishing up" |
+| `test_hostile_input_regressions` | One malformed `href`, `Location` or sitemap `<loc>` loses a whole page or the rest of the sitemap; 204 counts as indexable; a `javascript:` canonical marks a page canonicalised; equally linked pages score 0; a corrupt DB value empties a loaded crawl |
+| `test_canonicals_and_titles` | Repeated or conflicting canonicals (tags or `Link` headers) go unreported, conflicting ones still mark the page canonicalised, a header-only canonical is missed, or titles inside SVG/`<object>`/`<iframe>` count as page titles |
+| `test_analysis_persists_and_crawls_compare` | Analysis fields or the final `linked_from` are lost on reload, crawl comparison misreports changes or leaks another user's crawls, or a resumed crawl saves its end-of-crawl issues twice |
 
 ## router_tests.py
 

@@ -5,24 +5,57 @@ user's point of view: what this session is configured to do, and what it
 has done before. Loading a saved crawl, resuming one, archiving and
 deleting all live here, as does the pause/resume pair.
 
-Every one of these is scoped to the signed-in user. A crawl belonging to
-someone else is a 403, not a 404, except where saying it exists would
-leak something.
+Every one of these is scoped to the signed-in user, or for a guest to its
+own browser session (src/api/crawl_access.py). A crawl belonging to
+someone else answers 404, exactly like one that does not exist.
 
 Lifted out of main.py, which had grown past this project's 1,000-line
-limit. Behaviour is unchanged.
+limit. Upstream LibreCrawl's ownership fix (#117, #124), its load-size
+limit and the web archive download were ported in with the 2026-12 merge.
 """
 
 import os
+import re
 
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, jsonify, request, send_file, session
+
+from src.api.crawl_access import NOT_FOUND, accessible_crawl, can_access_crawl
+from src.core import warc_archiver
 
 
 def create_blueprint(login_required, get_or_create_crawler, get_session_settings,
-                     demo_mode=False):
-    """Build the blueprint. The callables belong to main.py."""
+                     demo_mode=False, load_max_rows=None):
+    """Build the blueprint. The callables belong to main.py.
+
+    ``load_max_rows`` returns the most rows a saved crawl may have and still
+    be loaded into memory (main.LOAD_MAX_ROWS, read at call time so a test
+    or an operator can change it).
+    """
     api = Blueprint('session_routes', __name__)
     DEMO_MODE = demo_mode
+
+    def warc_path(crawl_id):
+        # Read the module attribute each time: tests point it at a temp folder
+        return warc_archiver.warc_path_for_crawl(crawl_id, warc_archiver.ARCHIVES_DIR)
+
+    def too_large_to_load(crawl_id):
+        """A 413 when a saved crawl has too many rows to hold in memory, else None.
+
+        Only ever called after the access check, so the size of someone
+        else's crawl is never revealed.
+        """
+        limit = load_max_rows() if load_max_rows else None
+        if limit is None:
+            return None
+        from src.crawl_db import crawl_row_count
+        rows = crawl_row_count(crawl_id)
+        if rows <= limit:
+            return None
+        return jsonify({
+            'success': False,
+            'error': f'This crawl has {rows:,} rows, more than the {limit:,} that can be '
+                     f'loaded at once without running out of memory (set LOAD_MAX_ROWS to change it).'
+        }), 413
 
     @api.route('/api/get_settings')
     @login_required
@@ -102,6 +135,8 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
 
             crawls = get_user_crawls(user_id, limit=limit, offset=offset, status_filter=status_filter)
             total_count = get_crawl_count(user_id)
+            for crawl in crawls:
+                crawl['has_warc'] = os.path.isfile(warc_path(crawl['id']))
 
             return jsonify({
                 'success': True,
@@ -116,17 +151,15 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
     def get_crawl(crawl_id):
         """Get complete crawl data by ID"""
         try:
-            user_id = session.get('user_id')
-            from src.crawl_db import get_crawl_by_id, load_crawled_urls, load_crawl_links, load_crawl_issues
+            from src.crawl_db import load_crawled_urls, load_crawl_links, load_crawl_issues
 
-            # Get crawl metadata
-            crawl = get_crawl_by_id(crawl_id)
-            if not crawl:
-                return jsonify({'success': False, 'error': 'Crawl not found'}), 404
-
-            # Check ownership (guests have user_id = None)
-            if user_id and crawl.get('user_id') != user_id:
-                return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+            # Owners only; a guest sees only the crawls of its own session
+            crawl, error = accessible_crawl(crawl_id)
+            if error:
+                return error
+            too_large = too_large_to_load(crawl_id)
+            if too_large:
+                return too_large
 
             # Load all data
             urls = load_crawled_urls(crawl_id)
@@ -150,17 +183,14 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
     def load_crawl_into_session(crawl_id):
         """Load a historical crawl into the current session"""
         try:
-            user_id = session.get('user_id')
-            from src.crawl_db import get_crawl_by_id, load_crawled_urls, load_crawl_links, load_crawl_issues
+            from src.crawl_db import load_crawled_urls, load_crawl_links, load_crawl_issues
 
-            # Get crawl metadata
-            crawl = get_crawl_by_id(crawl_id)
-            if not crawl:
-                return jsonify({'success': False, 'error': 'Crawl not found'}), 404
-
-            # Check ownership
-            if user_id and crawl.get('user_id') != user_id:
-                return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+            crawl, error = accessible_crawl(crawl_id)
+            if error:
+                return error
+            too_large = too_large_to_load(crawl_id)
+            if too_large:
+                return too_large
 
             # Get current crawler instance
             crawler = get_or_create_crawler()
@@ -200,6 +230,14 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
             user_id = session.get('user_id')
             session_id = session.get('session_id')
 
+            # Ownership first, so a stranger can't learn a crawl's size from the 413
+            _, error = accessible_crawl(crawl_id)
+            if error:
+                return error
+            too_large = too_large_to_load(crawl_id)
+            if too_large:
+                return too_large
+
             # Get crawler for this session
             crawler = get_or_create_crawler()
 
@@ -225,18 +263,16 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
     def delete_crawl_endpoint(crawl_id):
         """Delete a crawl and all associated data"""
         try:
-            user_id = session.get('user_id')
-            from src.crawl_db import delete_crawl, get_crawl_by_id
+            from src.crawl_db import delete_crawl
 
-            # Verify ownership
-            crawl = get_crawl_by_id(crawl_id)
-            if not crawl:
-                return jsonify({'success': False, 'error': 'Crawl not found'}), 404
-
-            if user_id and crawl.get('user_id') != user_id:
-                return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+            _, error = accessible_crawl(crawl_id)
+            if error:
+                return error
 
             success = delete_crawl(crawl_id)
+            # The web archive goes with the crawl it belongs to
+            if success and os.path.isfile(warc_path(crawl_id)):
+                os.remove(warc_path(crawl_id))
             return jsonify({'success': success, 'message': 'Crawl deleted successfully' if success else 'Failed to delete crawl'})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)})
@@ -246,21 +282,32 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
     def archive_crawl(crawl_id):
         """Archive crawl (mark as archived but keep data)"""
         try:
-            user_id = session.get('user_id')
-            from src.crawl_db import set_crawl_status, get_crawl_by_id
+            from src.crawl_db import set_crawl_status
 
-            # Verify ownership
-            crawl = get_crawl_by_id(crawl_id)
-            if not crawl:
-                return jsonify({'success': False, 'error': 'Crawl not found'}), 404
-
-            if user_id and crawl.get('user_id') != user_id:
-                return jsonify({'success': False, 'error': 'Unauthorized'}), 403
+            _, error = accessible_crawl(crawl_id)
+            if error:
+                return error
 
             success = set_crawl_status(crawl_id, 'archived')
             return jsonify({'success': success, 'message': 'Crawl archived successfully' if success else 'Failed to archive crawl'})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)})
+
+    @api.route('/api/crawls/<int:crawl_id>/warc')
+    @login_required
+    def download_crawl_warc(crawl_id):
+        """Download the web archive saved during a crawl, for its owner only."""
+        from src.crawl_db import get_crawl_by_id
+        crawl = get_crawl_by_id(crawl_id)
+        if not can_access_crawl(crawl):
+            return jsonify({'success': False, 'error': NOT_FOUND}), 404
+
+        path = warc_path(crawl_id)
+        if not os.path.isfile(path):
+            return jsonify({'success': False, 'error': 'This crawl has no web archive'}), 404
+        domain = re.sub(r'[^A-Za-z0-9.-]', '_', crawl.get('base_domain') or 'site')
+        return send_file(path, mimetype='application/warc', as_attachment=True,
+                         download_name=f'toadstone-{domain}-{crawl_id}.warc.gz')
 
     @api.route('/api/crawls/stats')
     @login_required
@@ -268,22 +315,19 @@ def create_blueprint(login_required, get_or_create_crawler, get_session_settings
         """Get statistics about user's crawls"""
         try:
             user_id = session.get('user_id')
-            from src.crawl_db import get_crawl_count, get_database_size_mb
-            import sqlite3
+            from src.crawl_db import get_crawl_count, get_database_size_mb, get_db
 
-            # Get counts by status
-            conn = sqlite3.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'users.db'))
-            cursor = conn.cursor()
-
-            cursor.execute('''
-                SELECT status, COUNT(*) as count
-                FROM crawls
-                WHERE user_id = ?
-                GROUP BY status
-            ''', (user_id,))
-
-            status_counts = {row[0]: row[1] for row in cursor.fetchall()}
-            conn.close()
+            # Get counts by status. This opened "data/users.db" next to this
+            # file (src/api/data/users.db) after the move out of main.py, a
+            # database that does not exist, so the endpoint always failed.
+            with get_db() as conn:
+                rows = conn.execute('''
+                    SELECT status, COUNT(*) as count
+                    FROM crawls
+                    WHERE user_id = ?
+                    GROUP BY status
+                ''', (user_id,)).fetchall()
+            status_counts = {row[0]: row[1] for row in rows}
 
             return jsonify({
                 'success': True,
