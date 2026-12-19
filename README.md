@@ -13,6 +13,7 @@ This one is named after that, on purpose.
 [![Checks observed firing](https://img.shields.io/badge/checks%20observed%20firing-180%20in%20one%20sweep-2f6f4e)](#then-i-found-something-i-was-not-looking-for)
 [![Self-hosted](https://img.shields.io/badge/self--hosted-docker-2496ed)](#quick-start)
 [![Live demo](https://img.shields.io/badge/live%20demo-no%20sign--up-e0b254)](https://spcaeo.github.io/toadstone/)
+[![spcaeo/toadstone MCP server](https://glama.ai/mcp/servers/spcaeo/toadstone/badges/score.svg)](https://glama.ai/mcp/servers/spcaeo/toadstone)
 
 <table>
 <tr>
